@@ -1,0 +1,25 @@
+Fix the tangent PRNG key in the quadrotor step custom JVP rule.
+
+The rule built its tangent output by copying `dr_key` from the primal state, so the tangent
+carried a uint32 PRNG key where JAX requires a float0 zero tangent for an integer field. Any
+`jax.grad` through `Quadrotor.step` therefore failed with
+
+    Custom JVP rule must produce primal and tangent outputs with corresponding shapes and
+    dtypes, but got: primal uint32[n] with tangent uint32[n], expecting tangent float0[n]
+
+The tangent state already carries the correctly typed zero tangent, so the fix takes `dr_key`
+from `state_dot` instead of `state`.
+
+diff --git a/flightning/objects/quadrotor_obj.py b/flightning/objects/quadrotor_obj.py
+index 38660a7..f3f3f0a 100644
+--- a/flightning/objects/quadrotor_obj.py
++++ b/flightning/objects/quadrotor_obj.py
+@@ -300,7 +300,7 @@ class Quadrotor:
+
+             state_dot_new = state_dot.replace(
+                 p=p_tan, R=R_tan,
+-                v=v_tan, dr_key=state.dr_key
++                v=v_tan, dr_key=state_dot.dr_key
+             )
+
+             return state_new, state_dot_new
