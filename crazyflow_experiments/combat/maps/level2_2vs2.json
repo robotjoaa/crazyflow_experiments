@@ -1,0 +1,15 @@
+{
+    "name": "level2_2vs2",
+    "num_allied_units": 2,
+    "num_enemy_units": 2,
+    "groups": [
+        {"x": -4.0, "y": 0.8, "z": 2.0, "roll": 0, "pitch": 0, "yaw": 0, "faction": "ALLY", "units": {"DRONE": 1}},
+        {"x": -4.0, "y": -0.8, "z": 2.0, "roll": 0, "pitch": 0, "yaw": 0, "faction": "ALLY", "units": {"DRONE": 1}},
+        {"x": 4.0, "y": 0.8, "z": 2.0, "roll": 0, "pitch": 0, "yaw": 3.14, "faction": "ENEMY", "units": {"DRONE": 1}},
+        {"x": 4.0, "y": -0.8, "z": 2.0, "roll": 0, "pitch": 0, "yaw": 3.14, "faction": "ENEMY", "units": {"DRONE": 1}}
+    ],
+    "attack_point": [[-4.0, 0.8, 2.0], [-4.0, -0.8, 2.0]],
+    "track": "level2",
+    "track_scale": 2.0,
+    "orca_fallback": "least_violation"
+}

@@ -22,3 +22,6 @@
 	path = submodules/crazyflie-firmware
 	url = https://github.com/bitcraze/crazyflie-firmware.git
 	ignore = dirty  # crazyflie-firmware builds in place, so the working tree is always dirty
+[submodule "GPAE"]
+	path = GPAE
+	url = https://github.com/kim-seongmin/GPAE.git

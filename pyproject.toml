@@ -372,6 +372,7 @@ exclude = [
     "site-packages",
     "venv",
     "docs/conf.py",
+    "crazyflow_experiments/combat/baselines",  # Vendored training scripts, kept as upstream wrote them
 ]
 
 line-length = 100

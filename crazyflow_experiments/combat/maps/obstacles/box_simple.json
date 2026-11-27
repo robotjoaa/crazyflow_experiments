@@ -1,0 +1,6 @@
+{
+    "map_size" : [4,4,4],
+    "obstacle_dict": [
+        {"shape": "square", "pos": [0,0,1], "ori": [0,0,0,1], "size": [1,1,2]}
+    ]
+}

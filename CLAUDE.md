@@ -20,6 +20,7 @@ every dependency, so each experiment domain has its own environment, defined in 
 | `mppi` | `mppi_obstacles/` |
 | `figure8`, `learn2fly`, `throw` | `figure8/`, `learn2fly/`, `throw/` |
 | `vision` | `vision/` |
+| `combat` | `combat/`, a workspace of its own in `combat/pixi.toml` |
 | `pybullet`, `flightning`, `l2f`, `flightmare`, `diff-aero`, `aerial-gym` | Baselines for `benchmarks/` and `sim2real/` |
 
 Most scripts document the environment they need in their module docstring, in the form
@@ -37,6 +38,12 @@ pixi run test-all   # run all tests in their respective environments
 
 Each test module declares the environment it needs through `tests/conftest.py` and skips itself
 elsewhere, so the same suite covers every environment without failing for the wrong one.
+
+The `combat` environment is solved from `crazyflow_experiments/combat/pixi.toml` alone, so the
+baseline environments never block it: `pixi run --manifest-path crazyflow_experiments/combat/pixi.toml
+-e combat <command>`, and its `test` task runs `tests/test_combat_*.py`. It pins JAX 0.11.1 and
+JaxMARL 0.2.0, and installs `tfp-nightly` for distrax, overriding the TFP release that no longer
+imports on that JAX.
 
 ### Running Experiments
 
@@ -89,6 +96,14 @@ docstring, so only the cases that deviate are listed here.
 - `throw/collect.py` replays the recorded throws through the training checkpoints and writes
   success curves for evaluating recovery rate.
 - `learn2fly/export.py` writes the trained actor as a C header for the onboard firmware.
+- `combat/train.py --algo mappo|gpae [KEY=VALUE ...]` (the `train` task of the combat workspace)
+  trains on `combat/env.py`, the JaxMARL port of the pybullet SimpleCAAviary, with the scripts of
+  `combat/baselines/`: MAPPO of JaxMARL v0.2.0 and GPAE, vendored with only the environment swapped
+  and excluded from ruff. The configs are `combat/config/`, the wandb runs (offline by default) go
+  to `results/wandb`. Every run directory in `saves/combat/` stores the actor as PyTorch
+  `actor.th`, which `combat/torch_actor.py` (PyTorch only) runs outside JAX, e.g. in CrazySim, and
+  `combat/weights.py` converts exactly to the flax parameters that `combat/policy.py` and
+  `combat/render.py --checkpoint` use. The critic stays flax `critic.msgpack`.
 
 **Real drone deployment** requires launching in separate terminals first:
 ```bash
@@ -207,6 +222,7 @@ Evaluation scripts and tests that report such an error call these instead of com
 | `crazyflow_experiments/sysid/config_drones.toml` | Mass, pwm range, thrust curve and thrust limits of every drone model, one table per model, read by every experiment through `control.config.drone_params` |
 | `crazyflow_experiments/sysid/config_trajectories.toml` | The `[trajectory_sets]` of the identification flights |
 | `crazyflow_experiments/racing/config/track.toml` | Controller file, track layout, deployment checks |
+| `crazyflow_experiments/combat/maps/` | Unmodified copies of the SimpleCAAviary maps, obstacle presets and unit types of smaclike, and in `tracks/` of lsy_drone_racing's track configs and gate and obstacle models, which maps such as `level2_2vs3.json` name with `track` and `track_scale` |
 
 ## Code Style
 
