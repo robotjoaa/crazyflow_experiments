@@ -1,0 +1,13 @@
+{
+    "name": "lab_2vs1",
+    "num_allied_units": 2,
+    "num_enemy_units": 1,
+    "groups": [
+        {"x": -1.8, "y": 0.6, "z": 1.5, "roll": 0, "pitch": 0, "yaw": 0, "faction": "ALLY", "units": {"DRONE": 1}},
+        {"x": -1.8, "y": -0.6, "z": 1.5, "roll": 0, "pitch": 0, "yaw": 0, "faction": "ALLY", "units": {"DRONE": 1}},
+        {"x": 1.8, "y": 0.0, "z": 1.5, "roll": 0, "pitch": 0, "yaw": 3.14, "faction": "ENEMY", "units": {"DRONE": 1}}
+    ],
+    "attack_point": [[-1.8, 0.0, 1.5]],
+    "arena": [5.0, 4.0, 3.0],
+    "orca_fallback": "least_violation"
+}

@@ -1,0 +1,211 @@
+diff --git a/src/deck/drivers/src/ledring12.c b/src/deck/drivers/src/ledring12.c
+index f47403ae..77afa433 100644
+--- a/src/deck/drivers/src/ledring12.c
++++ b/src/deck/drivers/src/ledring12.c
+@@ -22,6 +22,10 @@
+  * along with this program. If not, see <http://www.gnu.org/licenses/>.
+  *
+  * ledring12.c: RGB Ring 12 Leds effects/driver
++ *
++ * Modified for the Crazyflow drone combat experiment: effect 19, combatEffect, shows a unit's
++ * team and hit points and flashes the headlight on every attack, from the `combat` parameters of
++ * src/modules/src/combat.c.
+  */
+ 
+ #include <stdint.h>
+@@ -601,6 +605,70 @@ static void setHeadlightsOn(bool on)
+ }
+ 
+ 
++/********** Combat: team colour, hit points, attacks **********/
++
++// Parameters of the `combat` group, src/modules/src/combat.c
++uint8_t combatTeam(void);
++float combatHp(void);
++uint16_t combatAttackCount(void);
++uint16_t combatFlashMs(void);
++uint8_t combatLedHeading(void);
++int8_t combatLedClockwise(void);
++uint8_t combatBrightness(void);
++
++/**
++ * The ring of a combat unit: blue for an ally, red for an enemy, dark for a dead unit.
++ *
++ * `ceil(N * hp)` of the N LEDs are lit. 12 o'clock is the LED at the drone's heading,
++ * `combat.ledHeading`, and the clock runs clockwise viewed from above, in the index direction
++ * `combat.ledClockwise` (the deck hangs under the drone facing down, which mirrors it). Lost hit
++ * points darken the LEDs from 1 o'clock on, clockwise, so the heading LED is the last one lit:
++ * with 2/3 of the hit points, 1 to 4 o'clock are dark and 5 round to 12 o'clock lit.
++ *
++ * Every change of `combat.attackCount` switches the headlight on for `combat.flashMs`. The
++ * effect owns the headlight while it runs; the ring timer applies `headlightEnable`.
++ */
++static void combatEffect(uint8_t buffer[][3], bool reset)
++{
++  static uint16_t lastAttack = 0;
++  static uint32_t flashUntil = 0;
++  const int n = CONFIG_DECK_LEDRING_NBR_LEDS;
++  const uint32_t now = T2M(xTaskGetTickCount());
++  const uint16_t attack = combatAttackCount();
++
++  if (reset) {
++    lastAttack = attack;
++    flashUntil = 0;
++  }
++  if (attack != lastAttack) {
++    lastAttack = attack;
++    flashUntil = now + combatFlashMs();
++  }
++  headlightEnable = (now < flashUntil) ? 1 : 0;
++
++  float hp = combatHp();
++  hp = (hp > 1.0f) ? 1.0f : hp;
++  int lit = (hp > 0.0f) ? (int)ceilf(hp * n - 1e-4f) : 0;
++  lit = (lit > n) ? n : lit;
++
++  const uint8_t level = combatBrightness();
++  uint8_t colour[3] = {0, 0, 0};
++  colour[combatTeam() ? 0 : 2] = level;  // Enemy red, ally blue
++
++  const int heading = combatLedHeading() % n;
++  const int step = (combatLedClockwise() < 0) ? n - 1 : 1;
++  for (int k = 0; k < n; k++) {
++    // k = 0 is 12 o'clock, k = 1 the next LED clockwise. The dark ones are k = 1 .. n - lit
++    const bool on = (lit > 0) && (k == 0 || k > n - lit);
++    const int led = (heading + step * k) % n;
++    if (on) {
++      COPY_COLOR(buffer[led], colour);
++    } else {
++      COPY_COLOR(buffer[led], part_black);
++    }
++  }
++}
++
+ /* LED-ring test effect */
+ #define TEST_INTENTS 20
+ static uint8_t test_pat[3][3] = {{TEST_INTENTS, 0, 0}, {0, TEST_INTENTS, 0}, {0, 0, TEST_INTENTS}};
+@@ -998,6 +1066,7 @@ Ledring12Effect effectsFct[] =
+   locSrvStatus,
+   timeMemEffect,
+   lighthouseEffect,
++  combatEffect,
+ };
+ 
+ /********** Light signal overriding **********/
+@@ -1204,6 +1273,7 @@ PARAM_GROUP_START(ring)
+  * | 16 | Status Localization Service   | \n
+  * | 17 | LED timing from memory        | \n
+  * | 18 | Lighthouse  Positioning       | \n
++ * | 19 | Combat (team, hit points)     | \n
+  */
+ PARAM_ADD_CORE(PARAM_UINT8 | PARAM_PERSISTENT, effect, &effect)
+ 
+diff --git a/src/modules/src/Kbuild b/src/modules/src/Kbuild
+index 874f9640..ff9ca023 100644
+--- a/src/modules/src/Kbuild
++++ b/src/modules/src/Kbuild
+@@ -2,6 +2,7 @@ obj-y += app_channel.o
+ obj-$(CONFIG_APP_ENABLE) += app_handler.o
+ obj-y += bootloader.o
+ obj-y += collision_avoidance.o
++obj-y += combat.o
+ obj-y += commander.o
+ obj-y += comm.o
+ obj-y += console.o
+diff --git a/src/modules/src/combat.c b/src/modules/src/combat.c
+new file mode 100644
+index 00000000..c1ae8eac
+--- /dev/null
++++ b/src/modules/src/combat.c
+@@ -0,0 +1,91 @@
++/**
++ * ,---------,       ____  _ __
++ * |  ,-^-,  |      / __ )(_) /_______________ _____  ___
++ * | (  O  ) |     / __  / / __/ ___/ ___/ __ `/_  / / _ \
++ * | / ,--´  |    / /_/ / / /_/ /__/ /  / /_/ / / /_/  __/
++ *    +------`   /_____/_/\__/\___/_/   \__,_/ /___/\___/
++ *
++ * Crazyflie control firmware
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, in version 3.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ *
++ * combat.c: State of a unit in the Crazyflow drone combat experiment, for the LED ring.
++ *
++ * The off-board game owns the combat state and writes it here as parameters: the team, the share
++ * of hit points left and a counter of the unit's attacks. Effect 19 of the LED ring deck
++ * (ledring12.c, combatEffect) shows them. Nothing here feeds back into flight; the LEDs only
++ * display what the game decided.
++ */
++
++#include <stdint.h>
++
++#include "param.h"
++
++static uint8_t team = 0;            // 0 ally (blue), 1 enemy (red)
++static float hp = 1.0f;             // Share of hit points left in [0, 1]; 0 is dead, ring dark
++static uint16_t attackCount = 0;    // Any change flashes the headlight: one attack
++static uint16_t flashMs = 150;      // Headlight on-time per attack, ms
++static uint8_t ledHeading = 0;      // Index of the LED at the drone's heading, 12 o'clock
++static int8_t ledClockwise = 1;     // +1 if increasing index runs clockwise viewed from above
++static uint8_t brightness = 0x40;   // Level of the team colour, 0..255
++
++uint8_t combatTeam(void) { return team; }
++float combatHp(void) { return hp; }
++uint16_t combatAttackCount(void) { return attackCount; }
++uint16_t combatFlashMs(void) { return flashMs; }
++uint8_t combatLedHeading(void) { return ledHeading; }
++int8_t combatLedClockwise(void) { return ledClockwise; }
++uint8_t combatBrightness(void) { return brightness; }
++
++/**
++ * State of a unit in the Crazyflow drone combat experiment, shown by effect 19 of the LED ring
++ * deck (`ring.effect = 19`).
++ */
++PARAM_GROUP_START(combat)
++
++/**
++ * @brief Team of the unit: 0 ally (blue), 1 enemy (red)
++ */
++PARAM_ADD(PARAM_UINT8, team, &team)
++
++/**
++ * @brief Share of hit points left in [0, 1]: ceil(12 * hp) LEDs lit, 0 dark (dead)
++ */
++PARAM_ADD(PARAM_FLOAT, hp, &hp)
++
++/**
++ * @brief Attack counter: any change flashes the headlight for `flashMs`
++ */
++PARAM_ADD(PARAM_UINT16, attackCount, &attackCount)
++
++/**
++ * @brief Headlight on-time per attack in ms (default: 150)
++ */
++PARAM_ADD(PARAM_UINT16, flashMs, &flashMs)
++
++/**
++ * @brief Index of the LED at the drone's heading, 12 o'clock (default: 0)
++ */
++PARAM_ADD(PARAM_UINT8 | PARAM_PERSISTENT, ledHeading, &ledHeading)
++
++/**
++ * @brief +1 if increasing LED index runs clockwise viewed from above, -1 otherwise (default: 1)
++ */
++PARAM_ADD(PARAM_INT8 | PARAM_PERSISTENT, ledClockwise, &ledClockwise)
++
++/**
++ * @brief Level of the team colour, 0..255 (default: 64)
++ */
++PARAM_ADD(PARAM_UINT8, brightness, &brightness)
++
++PARAM_GROUP_STOP(combat)
