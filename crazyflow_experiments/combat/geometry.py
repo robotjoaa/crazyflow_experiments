@@ -43,6 +43,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from crazyflow_experiments.combat.game.contract import (  # noqa: F401, re-exported
+    DIRECTIONS,
+    N_BASE_ACTIONS,
+    SIGHT_RANGE,
+)
 from crazyflow_experiments.combat.neighbors import select_neighbors
 from crazyflow_experiments.combat.numerics import dot, norm, round5
 
@@ -61,15 +66,9 @@ GROUND_HALF_EXTENTS = np.array([15.0, 15.0, 5.0])
 N_ARENA_WALLS = 6  # render_obs starts with the arena walls, which pybullet does not create
 CONTACT_DISTANCE = 0.00178  # p.getContactPoints reports shapes closer than this, margins included
 
-SIGHT_RANGE = 2.0  # AGENT_SIGHT_RANGE
 MOVE_CHECK_HORIZON = 0.5  # __can_move probes 0.5 * pref_speed ahead
 MIN_FLIGHT_HEIGHT = 0.3  # __can_move keeps the probe above this height
 TURN_TILT_LIMIT = 0.2  # __can_turn allows turning below this roll and pitch
-N_BASE_ACTIONS = 10  # Noop, stop, six moves and two turns precede the attack actions
-# smaclike Direction: north, south, east, west, up, down in the heading frame
-DIRECTIONS = np.array(
-    [[0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float64
-)
 
 
 def quat_to_matrix(quat: Array) -> Array:

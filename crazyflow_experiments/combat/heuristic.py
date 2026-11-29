@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 
+from crazyflow_experiments.combat.game import pytree
 from crazyflow_experiments.combat.geometry import DIRECTIONS, N_BASE_ACTIONS
 from crazyflow_experiments.combat.maps import SIGHT_RANGE
 
@@ -44,7 +44,7 @@ NOOP, STOP, FIRST_MOVE = 0, 1, 2
 SHOOTABLE, DIST, DELTA, HEALTH = 0, 1, slice(2, 5), 6
 
 
-@struct.dataclass
+@pytree.dataclass
 class HeuristicState:
     """Memory of the policy for every unit it controls.
 

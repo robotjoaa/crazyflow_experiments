@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Running trained combat policies on drones (crazyflow_experiments.combat.sim2real): the game and
+# the PyTorch actor on the CPU, without Crazyflow, JaxMARL or MuJoCo
+combat-runtime = [
+    "numpy>=2.0.0,<3",
+    "scipy>=1.14",
+    "jax==0.11.1",
+    "torch>=2.4",
+]
 racing = [
     "lsy_drone_racing"
 ]
@@ -345,6 +353,16 @@ wandb = "*"
 [tool.setuptools.packages.find]
 include = ["crazyflow_experiments*"]
 exclude = ["submodules*"]
+
+[tool.setuptools.package-data]
+# The combat maps, unit types, obstacle presets and race tracks that the game reads at runtime
+"crazyflow_experiments.combat" = [
+    "maps/*.json",
+    "maps/units/*.json",
+    "maps/obstacles/*.json",
+    "maps/tracks/*.toml",
+    "maps/tracks/*.xml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

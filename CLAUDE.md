@@ -104,6 +104,23 @@ docstring, so only the cases that deviate are listed here.
   `actor.th`, which `combat/torch_actor.py` (PyTorch only) runs outside JAX, e.g. in CrazySim, and
   `combat/weights.py` converts exactly to the flax parameters that `combat/policy.py` and
   `combat/render.py --checkpoint` use. The critic stays flax `critic.msgpack`.
+  `combat/game/contract.py` (numpy only) owns the rates, action IDs and observation layout that a
+  deployment must reproduce. `combat/game/core.py` (`CombatGame`) holds the rules without a
+  simulator, on measured `pos`, `vel`, `quat`; `CombatEnv` is that game plus Crazyflow and delegates
+  the game's attributes. `CombatEnv` options `drone_model` (`cf2x_L250`), `led_ring`, `dr_*`, `obs_noise`,
+  `telemetry_delay`, `cmd_delay`, `tick_jitter` and `controller_mass` are opt-in physics for the real
+  drones, `setpoint_anchor="reference"` an opt-in game option against drift, and the
+  `lab_*` maps are the 5 x 4 x 3 m lab arena. `combat/sim2real/` holds the deployment side:
+  `sim2real.load(run)` (or `sim2real.make(map, policy="smax")` without a checkpoint) gives a `CombatAgent` that plays the game on `Snapshot`s of measured drones
+  (`docs/Sim2Real_Quickstart.md`; the lean `combat-deploy` environment and the `combat-runtime`
+  extra hold only numpy, scipy, JAX and PyTorch), `lifecycle.Mission` takes the drones from their pads
+  through the fight to their landing (dead drones retire to exit zones along the walls), and `backends/crazyflow.py` (and the ideal
+  `backends/mock.py`) flies its setpoints with the env's physics (bit-identical to `CombatEnv`), `contract.py` refuses checkpoints
+  that do not fit, and `evaluate.py`, `sync_study.py` and `combat/lab_check.py` write their reports
+  to `results/combat/`. `combat/golden_reference.py` records `tests/data/combat_golden.npz`,
+  bitwise digests of `CombatEnv` rollouts; a change to the game must pass
+  `JAX_PLATFORMS=cpu ... golden_reference.py --check`, or be re-recorded on purpose. The digests
+  hold only on the CPU platform that recorded them.
 
 **Real drone deployment** requires launching in separate terminals first:
 ```bash

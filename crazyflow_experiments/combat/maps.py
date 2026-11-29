@@ -12,14 +12,16 @@ ones the EPyMARL runs trained on. `load_map` reproduces what `get_standard_map` 
       around the cubes, as `obstacle.from_file` does. The first six boxes of a preset are the arena
       walls, which exist only as such spheres. The others are boxes in pybullet as well.
 
-A map names either an obstacle preset (`obstacle_preset`) or a race track of lsy_drone_racing
-(`track`, with `track_scale`), and may name the `orca_fallback` of ORCA3D, `rvo` as the original
+A map names either an obstacle preset (`obstacle_preset`), a race track of lsy_drone_racing
+(`track`, with `track_scale`), or an empty arena (`arena`, its extents along x, y, z, centred on the
+origin horizontally, from the floor up, walls as planes as on the tracks), and may name the `orca_fallback` of ORCA3D, `rvo` as the original
 by default. `maps/tracks/` holds unmodified copies of the track configs and of
 the gate and obstacle models of lsy_drone_racing (commit 295e8dc, MIT licence). `load_track` builds
 the same structure as a preset from them, see its docstring.
 
-Additions of this repository, not in smaclike: the `level2_*` maps on the track, and the unit type
-`WEAKER_DRONE`, `WEAK_DRONE` with 30 instead of 24 hit points.
+Additions of this repository, not in smaclike: the `level2_*` maps on the track, the `lab_*` maps
+of the 5 x 4 x 3 m lab arena for the real drones, and the unit type `WEAKER_DRONE`, `WEAK_DRONE`
+with 30 instead of 24 hit points.
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
+from crazyflow_experiments.combat.game.contract import SIGHT_RANGE
+
 MAP_DIR = Path(__file__).parent / "maps"
-SIGHT_RANGE = 2.0  # AGENT_SIGHT_RANGE
 ENEMY_SCAN_RANGE = 4 * SIGHT_RANGE
 DEFAULT_SCAN_RANGE = 2.0  # UnitStats.minimum_scan_range
 CUBE_SIZE = 0.4  # Edge of the cubes from_file cuts the obstacles into
@@ -300,6 +303,15 @@ def load_map(name: str) -> CombatMap:
         map_size, obstacle_pos, obstacle_radius, render_obs = load_track(
             data["track"], data.get("track_scale", 1.0)
         )
+        wall_planes = True
+    elif "arena" in data:
+        length, width, height = (float(x) for x in data["arena"])
+        map_size, obstacle_pos, obstacle_radius = (
+            (length, width, height),
+            np.zeros((0, 3)),
+            np.zeros(0),
+        )
+        render_obs = arena_walls(width, length, height)
         wall_planes = True
     else:
         map_size, obstacle_pos, obstacle_radius, render_obs = load_obstacles(

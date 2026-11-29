@@ -21,18 +21,34 @@ parked drones alone.
 The physics runs faster than the 30 Hz of the environment. The policy and ORCA3D decide at the
 control frequency, and each decision is sent as a full state setpoint that Mellinger tracks at the
 firmware rates, 100 Hz position and 500 Hz attitude, as on a Crazyflie in CrazySim.
+
+`model="cf2x_L250"` builds the brushed Crazyflie of the real experiments instead, Crazyflow's
+`cf2x_L250` unchanged. Its Mellinger, like the firmware's, assumes 29 g against a 32.8 g body, so
+the drone hovers a few centimetres below its setpoint. `led_ring` adds the LED ring deck of the real
+drones as a payload the controller does not know about, and `randomize` draws per drone scales of
+mass, inertia, thrust curve and rotor dynamics. Both change the physics parameters only, never the
+controller's, as a real drone's firmware keeps its parameters whatever is mounted on it.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from crazyflow.control import Control
 from crazyflow.dynamics import Dynamics
 from crazyflow.sim import Sim
 from crazyflow.sim.pipeline import replace_fn
+
+from crazyflow_experiments.combat.game.contract import GAME_FREQ
+from crazyflow_experiments.combat.game.core import (  # noqa: F401, re-exported
+    PARK_SPACING,
+    PARK_Z,
+    park_spots,
+    state_setpoint,
+)
 
 if TYPE_CHECKING:
     from crazyflow.sim.data import SimData
@@ -49,9 +65,12 @@ MASS = BASE_MASS + 4 * PROP_MASS
 RPM_MIN = PWM2RPM_SCALE * MIN_PWM + PWM2RPM_CONST
 RPM_MAX = PWM2RPM_SCALE * MAX_PWM + PWM2RPM_CONST
 THRUST_MIN, THRUST_MAX = KF * RPM_MIN**2, KF * RPM_MAX**2  # Per motor in N
-CTRL_FREQ = 30  # SimpleCAAviary's ctrl_freq, the rate of the policy and of ORCA3D
-PARK_Z = -1e3  # Height of the parked dead drones, far out of laser, contact and sensing range
-PARK_SPACING = 1.0  # Distance between the parking spots along x, apart for any contact test
+CTRL_FREQ = GAME_FREQ  # SimpleCAAviary's ctrl_freq, the rate of the policy and of ORCA3D
+DRONE_MODELS = ("cf2_cs", "cf2x_L250")
+GRAVITY = 9.81
+# LED ring deck: 3.3 g, a 33 x 33 mm board under the drone. The offset of its plane below the
+# drone's centre of mass is an estimate, to be measured
+LED_RING_MASS, LED_RING_SIZE, LED_RING_OFFSET = 0.0033, 0.033, 0.015
 
 
 def inertia() -> np.ndarray:
@@ -65,8 +84,96 @@ def inertia() -> np.ndarray:
 
 
 def hover_rpm(gravity: float = 9.81) -> float:
-    """Rotor velocity at which the four motors carry the drone."""
+    """Rotor velocity at which the four motors carry the cf2_cs drone."""
     return float(np.sqrt(MASS * gravity / (4 * KF)))
+
+
+def per_drone(params: object, n_drones: int) -> object:
+    """Physics parameters with a leading (1, n_drones) axis, so that every drone has its own."""
+    names = ("mass", "J", "J_inv", "rpm2thrust", "rotor_dyn_coef")
+    return params.replace(
+        **{
+            k: jnp.broadcast_to(getattr(params, k), (1, n_drones, *getattr(params, k).shape))
+            for k in names
+        }
+    )
+
+
+def hover_rotor_vel(params: object) -> Array:
+    """Rotor velocity at which each drone's motors carry it, from its mass and thrust curve.
+
+    Args:
+        params: Per drone physics parameters, see `per_drone`.
+
+    Returns:
+        The rotor velocities, shape (1, n_drones, 4).
+    """
+    thrust = params.mass[..., 0] * GRAVITY / 4
+    k = params.rpm2thrust[..., 0, :]
+    k0, k1, k2 = k[..., 0], k[..., 1], k[..., 2]
+    rpm = (-k1 + jnp.sqrt(k1**2 + 4 * k2 * (thrust - k0))) / (2 * k2)
+    return jnp.broadcast_to(rpm[..., None], (*rpm.shape, 4))
+
+
+def led_ring_inertia(mass: float) -> np.ndarray:
+    """Added diagonal inertia of the LED ring deck about the new centre of mass of a drone.
+
+    The deck is a thin square plate `LED_RING_OFFSET` below the drone's centre of mass, which
+    moves toward it by the payload's share of that offset.
+    """
+    total = mass + LED_RING_MASS
+    shift = LED_RING_MASS * LED_RING_OFFSET / total
+    plate = LED_RING_MASS * LED_RING_SIZE**2 / 12
+    parallel = LED_RING_MASS * (LED_RING_OFFSET - shift) ** 2 + mass * shift**2
+    return np.array([plate + parallel, plate + parallel, 2 * plate])
+
+
+def with_led_ring(params: object, mass: float) -> object:
+    """Per drone physics parameters with the LED ring deck mounted.
+
+    Args:
+        params: Per drone physics parameters, see `per_drone`.
+        mass: The drone's mass without the deck, which places its centre of mass.
+    """
+    J = params.J + jnp.diag(jnp.asarray(led_ring_inertia(mass), params.J.dtype))
+    return params.replace(mass=params.mass + LED_RING_MASS, J=J, J_inv=jnp.linalg.inv(J))
+
+
+def randomize(
+    params: object,
+    key: Array,
+    mass: float = 0.0,
+    inertia: float = 0.0,
+    thrust: float = 0.0,
+    rotor: float = 0.0,
+) -> object:
+    """Per drone physics parameters scaled by uniform draws in [1 - bound, 1 + bound].
+
+    Args:
+        params: Per drone physics parameters, see `per_drone`.
+        key: Key of the draws.
+        mass: Bound of the mass scale.
+        inertia: Bound of the scale of the diagonal inertia, one draw per axis.
+        thrust: Bound of the scale of the thrust curve, the battery and propeller spread.
+        rotor: Bound of the scale of the rotor dynamics coefficients, the motors' response rate.
+
+    Returns:
+        The parameters with the drawn scales.
+    """
+    n = params.mass.shape[1]
+    keys = jax.random.split(key, 4)
+
+    def scale(k: Array, bound: float, shape: tuple) -> Array:
+        return 1.0 + bound * jax.random.uniform(k, shape, minval=-1.0, maxval=1.0)
+
+    J = params.J * scale(keys[1], inertia, (1, n, 1, 3))
+    return params.replace(
+        mass=params.mass * scale(keys[0], mass, (1, n, 1)),
+        J=J,
+        J_inv=jnp.linalg.inv(J),
+        rpm2thrust=params.rpm2thrust * scale(keys[2], thrust, (1, n, 1, 1)),
+        rotor_dyn_coef=params.rotor_dyn_coef * scale(keys[3], rotor, (1, n, 1, 1)),
+    )
 
 
 def build_sim(
@@ -76,8 +183,9 @@ def build_sim(
     state_freq: int = 100,
     attitude_freq: int = 500,
     device: str = "cpu",
+    model: str = "cf2_cs",
 ) -> Sim:
-    """A Crazyflow sim of cf2_cs drones under Mellinger state control.
+    """A Crazyflow sim of cf2_cs or cf2x_L250 drones under Mellinger state control.
 
     Args:
         n_worlds: Number of parallel worlds.
@@ -86,13 +194,34 @@ def build_sim(
         state_freq: Rate of Mellinger's position loop in Hz.
         attitude_freq: Rate of Mellinger's attitude loop in Hz.
         device: Device the sim runs on.
+        model: `cf2_cs`, the drone of SimpleCAAviary, or `cf2x_L250`, Crazyflow's brushed
+            Crazyflie as it is.
 
     Returns:
-        The sim, with its default data holding the cf2_cs parameters.
+        The sim, with its default data holding the model's parameters.
     """
     for rate in (CTRL_FREQ, state_freq, attitude_freq):
         if freq % rate:
             raise ValueError(f"Physics frequency {freq} Hz is no multiple of {rate} Hz")
+    if model not in DRONE_MODELS:
+        raise ValueError(f"Unknown drone model {model}, not one of {DRONE_MODELS}")
+    if model == "cf2x_L250":
+        sim = Sim(
+            n_worlds=n_worlds,
+            n_drones=n_drones,
+            drone="cf2x_L250",
+            dynamics=Dynamics.first_principles,
+            control=Control.state,
+            freq=freq,
+            state_freq=state_freq,
+            attitude_freq=attitude_freq,
+            force_torque_freq=attitude_freq,
+            device=device,
+        )
+        replace_fn(sim.step_pipeline, clip_floor_pos, "clip_floor_pos")
+        sim.build_step_fn()
+        sim.build_default_data()
+        return sim
     sim = Sim(
         n_worlds=n_worlds,
         n_drones=n_drones,
@@ -173,23 +302,18 @@ def clip_floor_pos(data: SimData) -> SimData:
     return data.replace(states=data.states.replace(pos=pos, vel=vel))
 
 
-def park_spots(n_drones: int) -> np.ndarray:
-    """Parking spot of every drone, in a row along x at `PARK_Z`."""
-    return np.stack(
-        [PARK_SPACING * np.arange(n_drones), np.zeros(n_drones), np.full(n_drones, PARK_Z)], -1
-    )
-
-
-def park(data: SimData, parked: Array) -> SimData:
+def park(data: SimData, parked: Array, rotor_vel: Array | float | None = None) -> SimData:
     """Move the parked drones of a single world to their spots, level and hovering at rest.
 
     Args:
         data: Crazyflow data of one world.
         parked: Drones to park, shape (n_drones,).
+        rotor_vel: Their hovering rotor velocity, None for the cf2_cs drone's.
 
     Returns:
         The data with the parked drones at rest in their spots.
     """
+    hover = hover_rpm() if rotor_vel is None else rotor_vel
     states = data.states
     spots = jnp.asarray(park_spots(parked.shape[0]), states.pos.dtype)[None]
     level = jnp.zeros_like(states.quat).at[..., 3].set(1.0)
@@ -199,33 +323,6 @@ def park(data: SimData, parked: Array) -> SimData:
         quat=jnp.where(mask, level, states.quat),
         vel=jnp.where(mask, 0.0, states.vel),
         ang_vel=jnp.where(mask, 0.0, states.ang_vel),
-        rotor_vel=jnp.where(
-            mask, jnp.asarray(hover_rpm(), states.rotor_vel.dtype), states.rotor_vel
-        ),
+        rotor_vel=jnp.where(mask, jnp.asarray(hover, states.rotor_vel.dtype), states.rotor_vel),
     )
     return data.replace(states=states)
-
-
-def state_setpoint(pos: Array, yaw: Array, vel: Array, yaw_rate: Array) -> Array:
-    """Full state setpoint that flies a velocity command until the next control step.
-
-    The position leads the current one by one control period along the command, so the position
-    loop tracks the commanded velocity rather than holding the drone in place. The yaw leads by half
-    a period: with the current yaw Mellinger turns 16% slower than commanded, with a full period
-    16% faster, and in between it follows the command to within 2%.
-
-    Args:
-        pos: Current positions, shape (..., 3).
-        yaw: Current yaws, shape (...).
-        vel: Commanded velocities, shape (..., 3).
-        yaw_rate: Commanded yaw rates, shape (...).
-
-    Returns:
-        The Mellinger command, shape (..., 16).
-    """
-    target_yaw = yaw + yaw_rate / (2 * CTRL_FREQ)
-    zeros = jnp.zeros_like(yaw)
-    quat = jnp.stack([zeros, zeros, jnp.sin(target_yaw / 2), jnp.cos(target_yaw / 2)], axis=-1)
-    acc = jnp.zeros_like(vel)
-    rates = jnp.stack([zeros, zeros, yaw_rate], axis=-1)
-    return jnp.concatenate([pos + vel / CTRL_FREQ, vel, acc, quat, rates], axis=-1)

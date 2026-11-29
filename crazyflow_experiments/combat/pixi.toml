@@ -1,8 +1,10 @@
-# Training environment of the drone combat experiment, GPAE and MAPPO on Crazyflow through JaxMARL.
+# Training environment of the drone combat experiment, GPAE and MAPPO on Crazyflow through JaxMARL,
+# and the lean environment that runs trained policies on drones.
 #
 # A workspace of its own, so its solve depends only on Crazyflow and the learners and never on the
 # benchmark baselines of the repository workspace. Run it with
 #   pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat <command>
+#   pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat-deploy <command>
 
 [workspace]
 name = "combat"
@@ -17,6 +19,12 @@ polars = "<2" # The repository tests collected alongside read results with it
 
 [pypi-dependencies]
 crazyflow_experiments = { path = "../..", editable = true }
+# Trained actors are stored as PyTorch .th files, for CrazySim and other non JAX consumers. The CPU
+# build keeps the CUDA libraries of JAX the only ones in the environment.
+torch = { version = ">=2.4", index = "https://download.pytorch.org/whl/cpu" }
+
+# Training: Crazyflow, the learners and their tools
+[feature.train.pypi-dependencies]
 crazyflow = { git = "https://github.com/learnsyslab/crazyflow.git", rev = "d28ec70" }
 jax = { version = "==0.11.1", extras = ["cuda12"] } # The version the repository workspace runs Crazyflow on
 mujoco = "==3.3.7"
@@ -31,9 +39,17 @@ hydra-core = ">=1.3.2"
 omegaconf = ">=2.3.0"
 wandb = "*"
 imageio = { version = "*", extras = ["ffmpeg"] } # Videos of render.py
-# Trained actors are stored as PyTorch .th files, for CrazySim and other non JAX consumers. The CPU
-# build keeps the CUDA libraries of JAX the only ones in the environment.
-torch = { version = ">=2.4", index = "https://download.pytorch.org/whl/cpu" }
+
+# Running trained policies (sim2real): the game and the actor, on the CPU, with the versions the
+# training environment resolved. No Crazyflow, JaxMARL, MuJoCo or CUDA
+[feature.runtime.pypi-dependencies]
+jax = "==0.11.1"
+numpy = "==2.5.4"
+scipy = "==1.18.1"
+torch = { version = "==2.15.0", index = "https://download.pytorch.org/whl/cpu" }
+
+[feature.runtime.activation.env]
+JAX_PLATFORMS = "cpu" # A deployment computes one game on the CPU, in about a millisecond per tick
 
 # distrax still requires the tensorflow-probability release, which installs the same module as
 # tfp-nightly. The marker no platform matches drops the release from the solve.
@@ -47,9 +63,10 @@ SCIPY_ARRAY_API = "1" # Crazyflow passes JAX arrays through scipy's Rotation
 # override it, e.g. for 1024 GPAE envs, which need 4.3 GiB
 XLA_PYTHON_CLIENT_MEM_FRACTION = "${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.15}"
 
-# One environment named after the experiment, which the test modules gate on
+# Environments named after the experiment, which the test modules gate on
 [environments]
-combat = { solve-group = "default" }
+combat = { features = ["train"], solve-group = "default" }
+combat-deploy = { features = ["runtime"], solve-group = "runtime" }
 
 [tasks]
 test = { cmd = "pytest tests/test_combat_*.py", cwd = "../.." }
