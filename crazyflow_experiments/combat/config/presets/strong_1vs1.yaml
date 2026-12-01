@@ -1,0 +1,8 @@
+# One STRONG_DRONE against one STRONG_DRONE in the lab arena: 70 hit points, 24 damage per hit,
+# 1.21 s cooldown, 0.6 m/s, 0.8 m range. Three hits kill, so fights last longer than with DRONEs,
+# and the slower units leave the cf2x_L250 more thrust headroom (section 2.4.2). Use with `lab`:
+#   train --algo mappo --preset lab --preset strong_1vs1
+MAP_NAME: lab_1vs1_strong
+TOTAL_TIMESTEPS: 2e7
+ENV_KWARGS:
+  episode_limit: 150 # Decisions: 30 s for the slower fights

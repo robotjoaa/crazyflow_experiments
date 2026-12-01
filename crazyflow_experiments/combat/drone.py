@@ -28,10 +28,19 @@ the drone hovers a few centimetres below its setpoint. `led_ring` adds the LED r
 drones as a payload the controller does not know about, and `randomize` draws per drone scales of
 mass, inertia, thrust curve and rotor dynamics. Both change the physics parameters only, never the
 controller's, as a real drone's firmware keeps its parameters whatever is mounted on it.
+
+The parameters of the cf2_cs model, of the LED ring and the measured overrides of the cf2x_L250
+come from `config/drones.toml`, read into a `DroneConfig` by `load_config`. Every function that
+uses them takes a `config`, the default file's if none; the module constants such as `KF` or
+`LED_RING_MASS` are the default file's values.
 """
 
 from __future__ import annotations
 
+import functools
+import tomllib
+from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import jax
@@ -54,38 +63,152 @@ if TYPE_CHECKING:
     from crazyflow.sim.data import SimData
     from jax import Array
 
-KF, KM = 1.97e-10, 1.175e-12  # Thrust and torque coefficients of cf2_cs.urdf
-PWM2RPM_SCALE, PWM2RPM_CONST = 0.3894, 3636.6  # DSLPIDControl for DroneModel.CF2CS
-MIN_PWM, MAX_PWM = 20000, 65535
-BASE_MASS, PROP_MASS = 0.0318, 0.0008
-BASE_INERTIA = np.array([1.6572e-5, 1.6656e-5, 2.9262e-5])
-PROP_INERTIA = np.array([2e-9, 1.67e-7, 1.68e-7])  # The URDF's ixx "0.000000002*50" parses as 2e-9
-PROP_XY, PROP_Z = 0.031, 0.021  # Prop link offsets from the base frame
-MASS = BASE_MASS + 4 * PROP_MASS
-RPM_MIN = PWM2RPM_SCALE * MIN_PWM + PWM2RPM_CONST
-RPM_MAX = PWM2RPM_SCALE * MAX_PWM + PWM2RPM_CONST
-THRUST_MIN, THRUST_MAX = KF * RPM_MIN**2, KF * RPM_MAX**2  # Per motor in N
+CONFIG_FILE = Path(__file__).parent / "config" / "drones.toml"
 CTRL_FREQ = GAME_FREQ  # SimpleCAAviary's ctrl_freq, the rate of the policy and of ORCA3D
 DRONE_MODELS = ("cf2_cs", "cf2x_L250")
 GRAVITY = 9.81
-# LED ring deck: 3.3 g, a 33 x 33 mm board under the drone. The offset of its plane below the
-# drone's centre of mass is an estimate, to be measured
-LED_RING_MASS, LED_RING_SIZE, LED_RING_OFFSET = 0.0033, 0.033, 0.015
 
 
-def inertia() -> np.ndarray:
-    """Inertia of the base and the prop links about their combined centre of mass."""
-    z_com = 4 * PROP_MASS * PROP_Z / MASS
-    prop_arm_sq = np.array(
-        [PROP_XY**2 + (PROP_Z - z_com) ** 2, PROP_XY**2 + (PROP_Z - z_com) ** 2, 2 * PROP_XY**2]
+@dataclass(frozen=True)
+class Cf2csConfig:
+    """The cf2_cs quadrotor of gym_pybullet_drones, see `config/drones.toml`."""
+
+    kf: float
+    km: float
+    pwm2rpm_scale: float
+    pwm2rpm_const: float
+    min_pwm: float
+    max_pwm: float
+    base_mass: float
+    prop_mass: float
+    base_inertia: tuple[float, float, float]
+    prop_inertia: tuple[float, float, float]
+    prop_xy: float
+    prop_z: float
+
+    @property
+    def mass(self) -> float:
+        """The base and the four prop links."""
+        return self.base_mass + 4 * self.prop_mass
+
+    @property
+    def rpm_min(self) -> float:
+        """Rotor speed at the lowest PWM."""
+        return self.pwm2rpm_scale * self.min_pwm + self.pwm2rpm_const
+
+    @property
+    def rpm_max(self) -> float:
+        """Rotor speed at the highest PWM."""
+        return self.pwm2rpm_scale * self.max_pwm + self.pwm2rpm_const
+
+    @property
+    def thrust_min(self) -> float:
+        """Thrust of one motor at the lowest PWM, N."""
+        return self.kf * self.rpm_min**2
+
+    @property
+    def thrust_max(self) -> float:
+        """Thrust of one motor at the highest PWM, N."""
+        return self.kf * self.rpm_max**2
+
+
+@dataclass(frozen=True)
+class L250Config:
+    """Measured values that replace Crazyflow's cf2x_L250, None to keep Crazyflow's."""
+
+    mass: float | None = None
+    inertia: tuple[float, float, float] | None = None
+    thrust_scale: float | None = None
+
+
+@dataclass(frozen=True)
+class LedRingConfig:
+    """The LED ring deck, a square board under the drone."""
+
+    mass: float
+    size: float
+    offset: float
+
+
+@dataclass(frozen=True)
+class DroneConfig:
+    """Every drone parameter of the combat experiment, from one file."""
+
+    cf2_cs: Cf2csConfig
+    cf2x_L250: L250Config
+    led_ring: LedRingConfig
+    source: str
+
+
+def _table(cls: type, data: dict, name: str, path: Path) -> object:
+    """A dataclass from a table, refusing unknown keys and, for required fields, missing ones."""
+    known = {f.name for f in fields(cls)}
+    unknown = set(data) - known
+    if unknown:
+        raise ValueError(f"{path}: unknown keys {sorted(unknown)} in [{name}]")
+    values = {k: tuple(float(x) for x in v) if isinstance(v, list) else v for k, v in data.items()}
+    return cls(**values)
+
+
+@functools.cache
+def load_config(path: Path | str | None = None) -> DroneConfig:
+    """The drone parameters of a file of the layout of `config/drones.toml`, its own if None."""
+    path = CONFIG_FILE if path is None else Path(path)
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    unknown = set(data) - {"cf2_cs", "cf2x_L250", "led_ring"}
+    if unknown:
+        raise ValueError(f"{path}: unknown tables {sorted(unknown)}")
+    for name in ("cf2_cs", "led_ring"):
+        if name not in data:
+            raise ValueError(f"{path}: needs a [{name}] table")
+    config = DroneConfig(
+        cf2_cs=_table(Cf2csConfig, data["cf2_cs"], "cf2_cs", path),
+        cf2x_L250=_table(L250Config, data.get("cf2x_L250", {}), "cf2x_L250", path),
+        led_ring=_table(LedRingConfig, data["led_ring"], "led_ring", path),
+        source=str(path),
     )
-    base_shift = BASE_MASS * np.array([z_com**2, z_com**2, 0.0])
-    return np.diag(BASE_INERTIA + base_shift + 4 * (PROP_INERTIA + PROP_MASS * prop_arm_sq))
+    l250 = config.cf2x_L250
+    if (l250.mass is not None and l250.mass <= 0) or (
+        l250.thrust_scale is not None and l250.thrust_scale <= 0
+    ):
+        raise ValueError(f"{path}: the cf2x_L250 mass and thrust scale must be positive")
+    return config
 
 
-def hover_rpm(gravity: float = 9.81) -> float:
+DEFAULT = load_config()
+_CS = DEFAULT.cf2_cs
+KF, KM = _CS.kf, _CS.km  # Thrust and torque coefficients of cf2_cs.urdf
+PWM2RPM_SCALE, PWM2RPM_CONST = _CS.pwm2rpm_scale, _CS.pwm2rpm_const
+MIN_PWM, MAX_PWM = _CS.min_pwm, _CS.max_pwm
+BASE_MASS, PROP_MASS = _CS.base_mass, _CS.prop_mass
+BASE_INERTIA, PROP_INERTIA = np.array(_CS.base_inertia), np.array(_CS.prop_inertia)
+PROP_XY, PROP_Z = _CS.prop_xy, _CS.prop_z
+MASS, RPM_MIN, RPM_MAX = _CS.mass, _CS.rpm_min, _CS.rpm_max
+THRUST_MIN, THRUST_MAX = _CS.thrust_min, _CS.thrust_max  # Per motor in N
+LED_RING_MASS = DEFAULT.led_ring.mass
+LED_RING_SIZE, LED_RING_OFFSET = DEFAULT.led_ring.size, DEFAULT.led_ring.offset
+
+
+def inertia(config: DroneConfig = DEFAULT) -> np.ndarray:
+    """Inertia of the cf2_cs base and prop links about their combined centre of mass."""
+    c = config.cf2_cs
+    z_com = 4 * c.prop_mass * c.prop_z / c.mass
+    prop_arm_sq = np.array(
+        [
+            c.prop_xy**2 + (c.prop_z - z_com) ** 2,
+            c.prop_xy**2 + (c.prop_z - z_com) ** 2,
+            2 * c.prop_xy**2,
+        ]
+    )
+    base_shift = c.base_mass * np.array([z_com**2, z_com**2, 0.0])
+    base_inertia, prop_inertia = np.array(c.base_inertia), np.array(c.prop_inertia)
+    return np.diag(base_inertia + base_shift + 4 * (prop_inertia + c.prop_mass * prop_arm_sq))
+
+
+def hover_rpm(gravity: float = 9.81, config: DroneConfig = DEFAULT) -> float:
     """Rotor velocity at which the four motors carry the cf2_cs drone."""
-    return float(np.sqrt(MASS * gravity / (4 * KF)))
+    return float(np.sqrt(config.cf2_cs.mass * gravity / (4 * config.cf2_cs.kf)))
 
 
 def per_drone(params: object, n_drones: int) -> object:
@@ -115,28 +238,30 @@ def hover_rotor_vel(params: object) -> Array:
     return jnp.broadcast_to(rpm[..., None], (*rpm.shape, 4))
 
 
-def led_ring_inertia(mass: float) -> np.ndarray:
+def led_ring_inertia(mass: float, config: DroneConfig = DEFAULT) -> np.ndarray:
     """Added diagonal inertia of the LED ring deck about the new centre of mass of a drone.
 
     The deck is a thin square plate `LED_RING_OFFSET` below the drone's centre of mass, which
     moves toward it by the payload's share of that offset.
     """
-    total = mass + LED_RING_MASS
-    shift = LED_RING_MASS * LED_RING_OFFSET / total
-    plate = LED_RING_MASS * LED_RING_SIZE**2 / 12
-    parallel = LED_RING_MASS * (LED_RING_OFFSET - shift) ** 2 + mass * shift**2
+    ring = config.led_ring
+    total = mass + ring.mass
+    shift = ring.mass * ring.offset / total
+    plate = ring.mass * ring.size**2 / 12
+    parallel = ring.mass * (ring.offset - shift) ** 2 + mass * shift**2
     return np.array([plate + parallel, plate + parallel, 2 * plate])
 
 
-def with_led_ring(params: object, mass: float) -> object:
+def with_led_ring(params: object, mass: float, config: DroneConfig = DEFAULT) -> object:
     """Per drone physics parameters with the LED ring deck mounted.
 
     Args:
         params: Per drone physics parameters, see `per_drone`.
         mass: The drone's mass without the deck, which places its centre of mass.
+        config: The drone parameters, the deck's among them.
     """
-    J = params.J + jnp.diag(jnp.asarray(led_ring_inertia(mass), params.J.dtype))
-    return params.replace(mass=params.mass + LED_RING_MASS, J=J, J_inv=jnp.linalg.inv(J))
+    J = params.J + jnp.diag(jnp.asarray(led_ring_inertia(mass, config), params.J.dtype))
+    return params.replace(mass=params.mass + config.led_ring.mass, J=J, J_inv=jnp.linalg.inv(J))
 
 
 def randomize(
@@ -184,6 +309,7 @@ def build_sim(
     attitude_freq: int = 500,
     device: str = "cpu",
     model: str = "cf2_cs",
+    config: DroneConfig = DEFAULT,
 ) -> Sim:
     """A Crazyflow sim of cf2_cs or cf2x_L250 drones under Mellinger state control.
 
@@ -195,7 +321,8 @@ def build_sim(
         attitude_freq: Rate of Mellinger's attitude loop in Hz.
         device: Device the sim runs on.
         model: `cf2_cs`, the drone of SimpleCAAviary, or `cf2x_L250`, Crazyflow's brushed
-            Crazyflie as it is.
+            Crazyflie with the measured values of `config` where it gives them.
+        config: The drone parameters, `config/drones.toml` by default.
 
     Returns:
         The sim, with its default data holding the model's parameters.
@@ -219,6 +346,16 @@ def build_sim(
             device=device,
         )
         replace_fn(sim.step_pipeline, clip_floor_pos, "clip_floor_pos")
+        l250 = config.cf2x_L250
+        params = sim.data.params
+        if l250.mass is not None:
+            params = params.replace(mass=jnp.full_like(params.mass, l250.mass))
+        if l250.inertia is not None:
+            J = jnp.diag(jnp.asarray(l250.inertia, params.J.dtype))
+            params = params.replace(J=J, J_inv=jnp.linalg.inv(J))
+        if l250.thrust_scale is not None:
+            params = params.replace(rpm2thrust=params.rpm2thrust * l250.thrust_scale)
+        sim.data = sim.data.replace(params=params)
         sim.build_step_fn()
         sim.build_default_data()
         return sim
@@ -234,37 +371,38 @@ def build_sim(
         force_torque_freq=attitude_freq,
         device=device,
     )
-    J = jnp.asarray(inertia(), dtype=jnp.float32)
+    c = config.cf2_cs
+    J = jnp.asarray(inertia(config), dtype=jnp.float32)
     params = sim.data.params.replace(
-        mass=jnp.array([MASS]),
-        L=jnp.array([PROP_XY]),
+        mass=jnp.array([c.mass]),
+        L=jnp.array([c.prop_xy]),
         J=J,
         J_inv=jnp.linalg.inv(J),
-        rpm2thrust=jnp.array([[0.0, 0.0, KF]]),
-        rpm2torque=jnp.array([[0.0, 0.0, KM]]),
+        rpm2thrust=jnp.array([[0.0, 0.0, c.kf]]),
+        rpm2torque=jnp.array([[0.0, 0.0, c.km]]),
     )
     controls = sim.data.controls
     # PWM maps linearly onto the motor force up to THRUST_MAX, and mass_thrust is the inverse map
     state = dict(
         controls.state.params,
-        mass=MASS,
-        thrust_max=THRUST_MAX,
-        mass_thrust=MAX_PWM / (4 * THRUST_MAX),
+        mass=c.mass,
+        thrust_max=c.thrust_max,
+        mass_thrust=c.max_pwm / (4 * c.thrust_max),
     )
     attitude = dict(
         controls.attitude.params,
-        pwm_min=MAX_PWM * THRUST_MIN / THRUST_MAX,
-        thrust_max=THRUST_MAX,
-        L=PROP_XY,
-        thrust2torque=KM / KF,
+        pwm_min=c.max_pwm * c.thrust_min / c.thrust_max,
+        thrust_max=c.thrust_max,
+        L=c.prop_xy,
+        thrust2torque=c.km / c.kf,
     )
     force_torque = dict(
         controls.force_torque.params,
-        thrust_min=THRUST_MIN,
-        thrust_max=THRUST_MAX,
-        L=PROP_XY,
-        rpm2thrust=jnp.array([0.0, 0.0, KF]),
-        thrust2torque=KM / KF,
+        thrust_min=c.thrust_min,
+        thrust_max=c.thrust_max,
+        L=c.prop_xy,
+        rpm2thrust=jnp.array([0.0, 0.0, c.kf]),
+        thrust2torque=c.km / c.kf,
     )
 
     def float32(params: dict) -> dict:
@@ -277,16 +415,17 @@ def build_sim(
     )
     sim.data = sim.data.replace(params=params, controls=controls)
     # The stock clip derives the motor range from the cf2x_P250 parameter file
-    replace_fn(sim.step_pipeline, clip_rotor_vel_cmd, "clip_rotor_vel_cmd")
+    clip = functools.partial(clip_rotor_vel_cmd, lower=c.rpm_min, upper=c.rpm_max)
+    replace_fn(sim.step_pipeline, clip, "clip_rotor_vel_cmd")
     replace_fn(sim.step_pipeline, clip_floor_pos, "clip_floor_pos")
     sim.build_step_fn()
     sim.build_default_data()
     return sim
 
 
-def clip_rotor_vel_cmd(data: SimData) -> SimData:
+def clip_rotor_vel_cmd(data: SimData, lower: float = RPM_MIN, upper: float = RPM_MAX) -> SimData:
     """Keep the commanded rotor velocities within the cf2_cs motor range."""
-    rotor_vel = jnp.clip(data.controls.rotor_vel, RPM_MIN, RPM_MAX)
+    rotor_vel = jnp.clip(data.controls.rotor_vel, lower, upper)
     return data.replace(controls=data.controls.replace(rotor_vel=rotor_vel))
 
 

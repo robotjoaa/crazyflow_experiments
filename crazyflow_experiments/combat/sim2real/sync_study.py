@@ -16,7 +16,8 @@ the same seeds as the synchronous baseline, and reports what changes:
     matters                    whether the win rate or the ally crashes moved by more than twice
                                the standard error of their difference
 
-The perturbations are those of `CombatEnv` (`cmd_delay`, `telemetry_delay`, `tick_jitter`,
+Every setting replaces the perturbations the run trained with: the synchronous baseline has none
+at all. The perturbations are those of `CombatEnv` (`cmd_delay`, `telemetry_delay`, `tick_jitter`,
 `obs_noise`), the same physics the `CrazyflowBackend` of the agent flies with. The decision
 latency of the policy adds nothing beyond `cmd_delay`: the agent runs the actor inline, in about a
 millisecond, within the tick that measured its observation.
@@ -35,7 +36,13 @@ from pathlib import Path
 import numpy as np
 
 from crazyflow_experiments.combat.policy import run_env
-from crazyflow_experiments.combat.sim2real.evaluate import AllyPolicy, divergence, evaluate, summary
+from crazyflow_experiments.combat.sim2real.evaluate import (
+    SYNCHRONOUS,
+    AllyPolicy,
+    divergence,
+    evaluate,
+    summary,
+)
 from crazyflow_experiments.utils.paths import RESULTS_DIR
 
 logger = logging.getLogger(__name__)
@@ -68,7 +75,7 @@ def study(run: Path, episodes: int, seed: int) -> dict[str, dict]:
     """Every setting of `SETTINGS` for one checkpoint, against its synchronous baseline."""
     rows, base = {}, None
     for name, kwargs in SETTINGS.items():
-        env = run_env(run, **kwargs)
+        env = run_env(run, **{**SYNCHRONOUS, **kwargs})
         stats = evaluate(env, AllyPolicy(env, run), episodes, seed)
         row = summary(stats)
         if base is None:

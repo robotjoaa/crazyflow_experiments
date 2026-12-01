@@ -275,3 +275,31 @@ def test_make_refuses_a_bad_policy(policy: object, message: str):
     """An unknown policy name or actions outside the action space are refused."""
     with pytest.raises(ValueError, match=message):
         sim2real.make("lab_2vs2", policy=policy)
+
+
+def test_the_evaluation_command_evaluates_runs_and_the_heuristic(run: Path):
+    """Rows for the run against its own and other enemies, and the heuristic in the same env."""
+    from crazyflow_experiments.combat.sim2real.evaluate import evaluate_runs, markdown
+
+    rows = evaluate_runs([run], 8, 0, [None, "smax"], synchronous=True, baseline=True)
+    assert len(rows) == 4
+    assert any(k.endswith("vs heuristic") for k in rows) and any(
+        k.endswith("vs smax") for k in rows
+    )
+    for r in rows.values():
+        assert r["won"] + r["lost"] + r["draw"] == pytest.approx(100.0)
+    assert markdown(rows, 8, True).count("\n| ") == 5  # Header and four rows
+
+
+def test_the_synchronous_baseline_drops_the_runs_perturbations(tmp_path: Path):
+    """A run trained with delays and noise is evaluated without any under `SYNCHRONOUS`."""
+    from crazyflow_experiments.combat.sim2real.evaluate import SYNCHRONOUS
+
+    perturbed = write_checkpoint(
+        tmp_path / "perturbed",
+        {"ticks_per_step": 6, "cmd_delay": 0.02, "tick_jitter": 0.1, "obs_noise": [0.001, 0.02, 0]},
+    )
+    assert run_env(perturbed).cmd_delay == 0.02
+    env = run_env(perturbed, **SYNCHRONOUS)
+    assert (env.delay_steps, env.jitter_steps, env.telemetry_steps) == (0, 0, 0)
+    assert not env.measured

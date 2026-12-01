@@ -10,6 +10,37 @@ checkpoint (`make`). It does not talk to radios, keep time or keep drones safe. 
 runtime of the sim2real plan (`Combat_Sim2Real_Plan.md`, milestones 5–8) once it exists. **Do not
 fly real drones with it yet:** the lab validations of section 6 of the plan come first.
 
+## Evaluating a trained checkpoint
+
+Four commands, all in the `combat` environment, each for one question. `<run>` is a run directory
+of `saves/combat/`; every command builds the env the run trained in (map, enemies, drones,
+perturbations) from its `config.yaml`.
+
+```bash
+P="pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat python crazyflow_experiments/combat"
+
+# How good is it? Win / loss / draw, crashes, separation, over 512 batched episodes, next to the
+# SMAX heuristic as the allies in the same env; --enemies tries other enemies, --synchronous drops
+# the perturbations the run trained with
+$P/sim2real/evaluate.py saves/combat/<run> --baseline [--enemies heuristic smax weakest] [--synchronous]
+
+# How sensitive is it to the lab's timing? Command and telemetry delays, tick jitter and sensor
+# noise one at a time against a synchronous baseline, flagged where they matter
+$P/sim2real/sync_study.py saves/combat/<run> [--episodes 512]
+
+# What does it do? Videos at 30 fps, one per view, in results/combat/
+MUJOCO_GL=egl $P/render.py --checkpoint saves/combat/<run> --episodes 3
+
+# Does it fly the whole lab mission through the deployment code? Takeoff from pads, the fight,
+# retire and landing on Crazyflow, every transition logged
+$P/examples/mission_in_crazyflow.py saves/combat/<run>
+```
+
+`evaluate.py` and `sync_study.py` write their tables, with json of the same numbers, to
+`results/combat/`. The same seed draws the same episodes for every row, so rows compare on equal
+terms. Before any flight, also check that the checkpoint fits the drones:
+`sim2real.load(run, hardware=True)` refuses one that was not trained for them.
+
 ## Install
 
 Inside this repository, the lean environment has everything the package needs (numpy, scipy, JAX

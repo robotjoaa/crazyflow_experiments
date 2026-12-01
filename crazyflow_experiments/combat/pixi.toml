@@ -65,6 +65,9 @@ XLA_PYTHON_CLIENT_MEM_FRACTION = "${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.15}"
 
 # Environments named after the experiment, which the test modules gate on
 [environments]
+# `default` is what `pixi run train` and `pixi run test` use without `-e`: the training stack, the same
+# solve as `combat`
+default = { features = ["train"], solve-group = "default" }
 combat = { features = ["train"], solve-group = "default" }
 combat-deploy = { features = ["runtime"], solve-group = "runtime" }
 

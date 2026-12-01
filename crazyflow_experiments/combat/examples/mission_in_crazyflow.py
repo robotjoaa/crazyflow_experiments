@@ -1,8 +1,8 @@
 """A whole lab mission in Crazyflow: takeoff from pads, the fight, retire to exit zones, landing.
 
 The drones are the lab's cf2x_L250 with the LED ring, the controller told their flying mass and the
-setpoints anchored to a reference (option C of the plan). The allies play a checkpoint, or the SMAX
-heuristic without one:
+setpoints anchored to a reference (option C of the plan), and the allies play the SMAX heuristic;
+or a checkpoint flies in the env it trained in, with its own drones, enemies and perturbations:
 
     pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat \
         python crazyflow_experiments/combat/examples/mission_in_crazyflow.py [saves/combat/<run>]
@@ -27,14 +27,14 @@ PHYSICS = {"drone_model": "cf2x_L250", "led_ring": True, "controller_mass": "nom
 
 def main(run: Path | None, seed: int):
     """Fly one mission and log its transitions."""
-    if run is None:
-        agent = sim2real.make(
-            "lab_2vs2", policy="smax", seed=seed, **GAME, setpoint_anchor="reference"
-        )
-    else:
+    if run is None:  # SMAX allies on the lab drones
+        game = {**GAME, "setpoint_anchor": "reference"}
+        agent = sim2real.make("lab_2vs2", policy="smax", seed=seed, **game)
+        env = CombatEnv(agent.spec.map, **game, **PHYSICS)
+        backend = sim2real.CrazyflowBackend(env, jax.random.key(seed))
+    else:  # The checkpoint in the env it trained in, its drones, enemies and perturbations
         agent = sim2real.load(run, seed=seed)
-    env = CombatEnv(agent.spec.map, **GAME, setpoint_anchor="reference", **PHYSICS)
-    backend = sim2real.CrazyflowBackend(env, jax.random.key(seed))
+        backend = sim2real.CrazyflowBackend.from_run(run, seed=seed)
     mission = sim2real.Mission(agent)
     _, snapshot = backend.reset(jax.random.key(seed), on_pads=True)
     mission.start(snapshot)

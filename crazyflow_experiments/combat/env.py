@@ -210,6 +210,7 @@ class CombatEnv(MultiAgentEnv):
         cmd_delay: float = 0.0,
         tick_jitter: float = 0.0,
         controller_mass: float | str | None = None,
+        drone_config: str | None = None,
         setpoint_anchor: str = "measured",
         anchor_bound: float = 0.2,
     ):
@@ -275,6 +276,9 @@ class CombatEnv(MultiAgentEnv):
                 drone's nominal flying mass, the model's with the LED ring if mounted, as a
                 calibrated firmware would hold it. None keeps the model's controller: the true mass
                 for cf2_cs, 29 g for cf2x_L250. The randomized mass stays unknown to it.
+            drone_config: A file of the layout of `config/drones.toml` with the parameters of the
+                drones and the LED ring, e.g. the measured mass of the lab's drones. None reads
+                `config/drones.toml`.
             setpoint_anchor: `measured` or `reference`, see `CombatGame`.
             anchor_bound: Distance at which the reference re-anchors, see `CombatGame`.
         """
@@ -314,6 +318,8 @@ class CombatEnv(MultiAgentEnv):
         self.observation_spaces = {a: Box(-1.0, 1.0, (self.obs_size,)) for a in self.agents}
         self.action_spaces = {a: Discrete(self.n_actions) for a in self.agents}
 
+        self.drone_config = drone.load_config(drone_config)
+        self.hover = drone.hover_rpm(config=self.drone_config)  # Of the cf2_cs drone
         self.sim = drone.build_sim(
             1,
             m.n_units,
@@ -322,6 +328,7 @@ class CombatEnv(MultiAgentEnv):
             attitude_freq,
             device=jax.default_backend(),
             model=drone_model,
+            config=self.drone_config,
         )
         self.sim_step = self.sim.build_step_fn()  # The pure step of the sim's pipeline
         self.n_substeps = freq // drone.CTRL_FREQ
@@ -329,7 +336,8 @@ class CombatEnv(MultiAgentEnv):
         self.own_physics = drone_model != "cf2_cs" or led_ring or any(self.dr.values())
         self.nominal_mass = float(np.asarray(self.sim.default_data.params.mass).ravel()[0])
         if controller_mass == "nominal":
-            controller_mass = self.nominal_mass + (drone.LED_RING_MASS if led_ring else 0.0)
+            ring = self.drone_config.led_ring.mass if led_ring else 0.0
+            controller_mass = self.nominal_mass + ring
         if controller_mass is not None and not (
             isinstance(controller_mass, (int, float)) and controller_mass > 0
         ):
@@ -396,11 +404,11 @@ class CombatEnv(MultiAgentEnv):
         default = self.sim.default_data
         sim_key = jax.random.fold_in(typed_key(key), RESET_STREAMS["sim"])
         dtype = default.states.pos.dtype
-        rotor_vel = jnp.full_like(default.states.rotor_vel, drone.hover_rpm())
+        rotor_vel = jnp.full_like(default.states.rotor_vel, self.hover)
         if self.own_physics:
             params = drone.per_drone(default.params, m.n_units)
             if self.led_ring:
-                params = drone.with_led_ring(params, self.nominal_mass)
+                params = drone.with_led_ring(params, self.nominal_mass, self.drone_config)
             if any(self.dr.values()):
                 params = drone.randomize(
                     params, jax.random.fold_in(key, RESET_STREAMS["physics"]), **self.dr
@@ -592,7 +600,7 @@ class CombatEnv(MultiAgentEnv):
             key, state, unit_act, target, collision, meas.pos, meas.vel, meas.quat
         )
         sim, setpoints, telemetry = self._fly(state.sim, state.setpoints, out.setpoint, key)
-        hover = drone.hover_rotor_vel(sim.params) if self.own_physics else None
+        hover = drone.hover_rotor_vel(sim.params) if self.own_physics else self.hover
         sim = drone.park(sim, ~state.alive, hover)  # The dead leave the world
         state = state.replace(sim=sim, setpoints=setpoints)
         if self.measured:

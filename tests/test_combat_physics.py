@@ -161,3 +161,61 @@ def test_option_c_holds_the_ringed_drone_up(kwargs: dict, max_drift: float | Non
         assert drop > 0.2
     else:
         assert drop < max_drift
+
+
+def config_file(
+    tmp_path: object, cf2_cs: dict | None = None, l250: str = "", ring: str = ""
+) -> str:
+    """A drone config: the default file with values replaced or added."""
+    text = (drone.CONFIG_FILE).read_text()
+    for key, value in (cf2_cs or {}).items():
+        lines = [ln for ln in text.splitlines() if ln.startswith(f"{key} =")]
+        text = text.replace(lines[0], f"{key} = {value}")
+    text = text.replace("[cf2x_L250]\n", f"[cf2x_L250]\n{l250}\n")
+    if ring:
+        text = text.replace("mass = 0.0033", ring)
+    path = tmp_path / "drones.toml"
+    path.write_text(text)
+    return str(path)
+
+
+def test_the_default_config_holds_the_constants():
+    """`config/drones.toml` is where the module constants come from, to the bit."""
+    cfg = drone.load_config()
+    assert (drone.KF, drone.MAX_PWM, drone.PROP_XY) == (1.97e-10, 65535, 0.031)
+    assert cfg.cf2_cs.mass == drone.MASS == 0.0318 + 4 * 0.0008
+    assert cfg.led_ring.mass == drone.LED_RING_MASS == 0.0033
+    assert cfg.cf2x_L250 == drone.L250Config()  # No overrides: Crazyflow's L250 as it is
+
+
+def test_a_config_file_changes_the_cf2_cs_drone(tmp_path: object):
+    """A heavier base in the file makes the env's cf2_cs heavier, with its hover speed."""
+    path = config_file(tmp_path, {"base_mass": 0.0350})
+    env = CombatEnv(MAP, drone_config=path)
+    params = env.reset(jax.random.key(0))[1].sim.params
+    np.testing.assert_allclose(np.asarray(params.mass).ravel(), 0.0350 + 4 * 0.0008, rtol=1e-6)
+    assert env.hover == pytest.approx(drone.hover_rpm(config=drone.load_config(path)))
+    assert env.hover > drone.hover_rpm()
+
+
+def test_measured_l250_values_replace_crazyflows(tmp_path: object):
+    """The measured mass and thrust scale take over; `nominal` controller mass follows them."""
+    path = config_file(tmp_path, l250="mass = 0.0352\nthrust_scale = 1.1", ring="mass = 0.0040")
+    env = CombatEnv(
+        MAP, drone_model="cf2x_L250", led_ring=True, controller_mass="nominal", drone_config=path
+    )
+    _, state = env.reset(jax.random.key(0))
+    np.testing.assert_allclose(
+        np.asarray(state.sim.params.mass).ravel(), 0.0352 + 0.0040, rtol=1e-6
+    )
+    assert float(state.sim.controls.state.params["mass"]) == pytest.approx(0.0392, rel=1e-6)
+    stock = CombatEnv(MAP, drone_model="cf2x_L250").reset(jax.random.key(0))[1].sim.params
+    ratio = np.asarray(state.sim.params.rpm2thrust) / np.asarray(stock.rpm2thrust)
+    np.testing.assert_allclose(ratio[np.isfinite(ratio)], 1.1, rtol=1e-6)
+
+
+def test_a_config_with_an_unknown_key_is_refused(tmp_path: object):
+    """A misspelt key fails loudly rather than being ignored."""
+    path = config_file(tmp_path, l250="weight = 0.036")
+    with pytest.raises(ValueError, match="unknown keys"):
+        drone.load_config(path)

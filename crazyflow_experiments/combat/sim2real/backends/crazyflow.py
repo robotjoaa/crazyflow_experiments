@@ -135,7 +135,7 @@ class CrazyflowBackend:
     def _fly_fn(self, world: World, setpoint: Array, alive: Array, key: Array) -> World:
         env = self.env
         sim, setpoints, telemetry = env._fly(world.sim, world.setpoints, setpoint, key)
-        hover = drone.hover_rotor_vel(sim.params) if env.own_physics else None
+        hover = drone.hover_rotor_vel(sim.params) if env.own_physics else env.hover
         sim = drone.park(sim, ~alive, hover)
         meas = env._measure(sim, telemetry) if env.measured else None
         return World(sim=sim, setpoints=setpoints, meas=meas)

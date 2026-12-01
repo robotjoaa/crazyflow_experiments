@@ -9,6 +9,10 @@ PyTorch `actor.th` of `torch_actor.py`, which `weights.py` converts back for JAX
 
 Run with
     pixi run --manifest-path crazyflow_experiments/combat/pixi.toml train --algo gpae SEED=1
+
+`--preset NAME` (repeatable) merges `config/presets/NAME.yaml` over the algorithm's config, in the
+order given, and the `KEY=VALUE` overrides over the presets: `--preset lab` holds the lab's drones
+and game, `--preset strong_1vs1` a scenario on top of it.
 """
 
 from __future__ import annotations
@@ -37,21 +41,30 @@ ALGORITHMS: dict[str, tuple[ModuleType, str]] = {
     "gpae": (gpae_rnn, "gpae_rnn.yaml"),
 }
 CONFIG_DIR = Path(__file__).parent / "config"
+PRESET_DIR = CONFIG_DIR / "presets"
 SAVE_DIR = SAVES_DIR / "combat"
 
 
-def load_config(algo: str, overrides: list[str]) -> dict:
-    """The config of an algorithm with the command line overrides applied.
+def load_config(algo: str, overrides: list[str], presets: list[str] | None = None) -> dict:
+    """The config of an algorithm with the presets and then the command line overrides applied.
 
     Args:
         algo: `mappo` or `gpae`.
         overrides: Entries as `KEY=VALUE`, e.g. `SEED=1` or `ENV_KWARGS.init_vel_noise=0.1`.
+        presets: Names of files in `config/presets/`, merged in this order.
 
     Returns:
-        The config as a plain dict.
+        The config as a plain dict, with the presets it was built from under `PRESETS`.
     """
     config = OmegaConf.load(CONFIG_DIR / ALGORITHMS[algo][1])
+    for name in presets or []:
+        path = PRESET_DIR / f"{name}.yaml"
+        if not path.exists():
+            known = sorted(p.stem for p in PRESET_DIR.glob("*.yaml"))
+            raise ValueError(f"Unknown preset {name!r}, the presets are {known}")
+        config = OmegaConf.merge(config, OmegaConf.load(path))
     config = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
+    config.PRESETS = list(presets or [])
     config = OmegaConf.to_container(config, resolve=True)
     config["TOTAL_TIMESTEPS"] = int(float(config["TOTAL_TIMESTEPS"]))
     return config
@@ -127,9 +140,15 @@ def main() -> None:
     """Parse the command line and train."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--algo", choices=sorted(ALGORITHMS), required=True)
+    parser.add_argument(
+        "--preset",
+        action="append",
+        default=[],
+        help="A file of config/presets/, merged before the overrides; repeat to stack presets",
+    )
     parser.add_argument("overrides", nargs="*", help="Config entries as KEY=VALUE")
     args = parser.parse_args()
-    train(args.algo, load_config(args.algo, args.overrides))
+    train(args.algo, load_config(args.algo, args.overrides, args.preset))
 
 
 if __name__ == "__main__":

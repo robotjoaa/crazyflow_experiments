@@ -1,0 +1,35 @@
+# Drone parameters of the combat experiment, read by `combat/drone.py`.
+#
+# `CombatEnv(drone_config="path/to/file.toml")` reads another file of this layout, e.g. with the
+# measured mass of the lab's drones. Every key of a table must be given; unknown keys are refused.
+# SI units: kg, m, kg m^2, N/rpm^2, Nm/rpm^2.
+
+# The cf2_cs quadrotor of gym_pybullet_drones that SimpleCAAviary flies (`drone_model="cf2_cs"`),
+# from cf2_cs.urdf and DSLPIDControl
+[cf2_cs]
+kf = 1.97e-10 # Thrust coefficient, N per rpm^2
+km = 1.175e-12 # Yaw torque coefficient, Nm per rpm^2
+pwm2rpm_scale = 0.3894 # DSLPIDControl's PWM to rpm map for DroneModel.CF2CS
+pwm2rpm_const = 3636.6
+min_pwm = 20000 # DSLPIDControl's PWM range
+max_pwm = 65535
+base_mass = 0.0318
+prop_mass = 0.0008 # Each of the four prop links
+base_inertia = [1.6572e-5, 1.6656e-5, 2.9262e-5] # Diagonal, about the base link's origin
+prop_inertia = [2e-9, 1.67e-7, 1.68e-7] # The URDF's ixx "0.000000002*50" parses as 2e-9
+prop_xy = 0.031 # Prop link offsets from the base frame
+prop_z = 0.021
+
+# The brushed Crazyflie of the lab (`drone_model="cf2x_L250"`). Crazyflow's cf2x_L250 is used as it
+# is; set a value to replace it with a measurement of the lab's drones (without the LED ring, which
+# `led_ring` adds). Leave a key out, or comment it, to keep Crazyflow's.
+[cf2x_L250]
+# mass = 0.0328                           # Body mass with battery, kg (Crazyflow: 0.0328)
+# inertia = [2.3951e-5, 2.3951e-5, 3.2347e-5]  # Diagonal inertia, kg m^2 (Crazyflow's)
+# thrust_scale = 1.0                      # Factor on Crazyflow's thrust curve, from a thrust stand
+
+# The LED ring deck (`led_ring=True`): 3.3 g, a 33 x 33 mm board under the drone
+[led_ring]
+mass = 0.0033
+size = 0.033 # Edge of the board, m
+offset = 0.015 # Distance of its plane below the drone's centre of mass, m (an estimate)

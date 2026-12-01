@@ -1,0 +1,24 @@
+# The lab's drones and game: every option a checkpoint needs to fly the real drones, so that
+# `sim2real.load(run, hardware=True)` accepts it (docs/Combat_Sim2Real_Plan.md, sections 2.4 and 3.6).
+#   train --algo mappo --preset lab [--preset <scenario>] [KEY=VALUE ...]
+# Replace the estimates marked "measure" with the values of the lab characterization (milestone L).
+MAP_NAME: lab_1vs1 # The first flights; a scenario preset or MAP_NAME=... picks another lab map
+ENV_KWARGS:
+  ticks_per_step: 6 # 5 Hz decisions, 30 Hz setpoints
+  episode_limit: 100 # Decisions: 20 s
+  enemy_policy_mode: heuristic # The physical enemies fly smaclike's attack-move
+  spawn_mode: map # The map's start poses, where the drones take off to
+  drone_model: cf2x_L250
+  led_ring: true
+  controller_mass: nominal # Set ctrlMel.mass of every drone to the same flying mass
+  setpoint_anchor: reference # Option C against drift (section 2.4.1)
+  drone_config: null # measure: a copy of config/drones.toml with the weighed mass and thrust_scale
+  dr_mass: 0.05
+  dr_inertia: 0.05
+  dr_thrust: 0.05 # Battery and propeller spread
+  dr_rotor: 0.1
+  obs_noise: [0.001, 0.02, 0.005] # measure: mocap position (m), EKF velocity (m/s), attitude (rad)
+  telemetry_delay: 0.01 # measure: EKF telemetry older than the mocap pose, s
+  cmd_delay: 0.02 # measure: the setpoint latency of the radio, s; the one that matters (3.6.1)
+  tick_jitter: 0.1
+  init_vel_noise: 0.05 # measure: the residual speed after takeoff, m/s

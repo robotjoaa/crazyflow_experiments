@@ -18,10 +18,23 @@ the perturbation alone separates them.
 
 Policies are `smax`, the SMAX heuristic of `heuristic.py` acting for the allies, or a trained
 checkpoint through `policy.TrainedPolicy`.
+
+From the command line, checkpoints are evaluated in the env they trained in (their map, enemies,
+drones and perturbations), optionally against other enemies, without perturbations, and next to the
+SMAX heuristic playing the allies in the same env:
+
+    pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat python
+        crazyflow_experiments/combat/sim2real/evaluate.py saves/combat/<run> [<run> ...]
+        [--episodes 512] [--enemies heuristic smax weakest] [--synchronous] [--baseline]
+
+The table goes to the console and, with a json of the same numbers, to `results/combat/`.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,13 +42,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from crazyflow_experiments.combat.policy import TrainedPolicy
+from crazyflow_experiments.combat.policy import TrainedPolicy, run_env
+from crazyflow_experiments.utils.paths import RESULTS_DIR, new_recording_path
 
 if TYPE_CHECKING:
     from jax import Array
 
     from crazyflow_experiments.combat.env import CombatEnv
 
+logger = logging.getLogger(__name__)
+
+# No perturbation at all, whatever a run trained with: what `--synchronous` and the synchronous
+# baseline of `sync_study.py` evaluate in
+SYNCHRONOUS = {"cmd_delay": 0.0, "telemetry_delay": 0.0, "tick_jitter": 0.0, "obs_noise": (0, 0, 0)}
 STAT_NAMES = (
     "won",
     "lost",
@@ -171,3 +190,94 @@ def summary(stats: dict[str, np.ndarray]) -> dict[str, float]:
     out["min_separation_p5"] = float(np.percentile(stats["min_separation"], 5))
     out["track_error"] = float(stats["track_error"].mean())
     return out
+
+
+def evaluate_runs(
+    runs: list[Path],
+    episodes: int,
+    seed: int,
+    enemies: list[str | None],
+    synchronous: bool,
+    baseline: bool,
+) -> dict[str, dict[str, float]]:
+    """The summary of every run against every enemy mode, and of the heuristic if asked.
+
+    Args:
+        runs: Run directories.
+        episodes: Episodes per row, one batch.
+        seed: Seed of the episodes; the same seed draws the same episodes for every row.
+        enemies: Enemy modes, None for the run's own.
+        synchronous: Evaluate without the perturbations the runs trained with.
+        baseline: Add a row of the SMAX heuristic as the allies in each env.
+
+    Returns:
+        The summaries, keyed by row label.
+    """
+    rows = {}
+    for run in runs:
+        for enemy in enemies:
+            overrides = {"enemy_policy_mode": enemy, **(SYNCHRONOUS if synchronous else {})}
+            env = run_env(run, **overrides)
+            label = f"{run.name} vs {env.enemy_policy_mode}"
+            rows[label] = summary(evaluate(env, AllyPolicy(env, run), episodes, seed))
+            logger.info(f"{label}: {rows[label]}")
+            if baseline:
+                key = f"SMAX heuristic in {run.name}'s env vs {env.enemy_policy_mode}"
+                rows[key] = summary(evaluate(env, AllyPolicy(env), episodes, seed))
+                logger.info(f"{key}: {rows[key]}")
+    return rows
+
+
+def markdown(rows: dict[str, dict[str, float]], episodes: int, synchronous: bool) -> str:
+    """The rows as a markdown table."""
+    title = "without perturbations" if synchronous else "in the envs they trained in"
+    lines = [
+        f"# Evaluation {title}, {episodes} episodes per row",
+        "",
+        "| allies | won % | lost % | draw % | ally crashes | enemy crashes | min sep (m) "
+        "| p5 sep (m) | track err (m) | decisions |",
+        "|---" * 10 + "|",
+    ]
+    for label, r in rows.items():
+        lines.append(
+            f"| {label} | {r['won']:.1f} | {r['lost']:.1f} | {r['draw']:.1f} "
+            f"| {r['ally_crashes']:.3f} | {r['enemy_crashes']:.3f} | {r['min_separation']:.3f} "
+            f"| {r['min_separation_p5']:.3f} | {r['track_error']:.4f} | {r['length']:.1f} |"
+        )
+    return "\n".join(lines)
+
+
+def main():
+    """Evaluate the runs of the command line and write the table."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("runs", nargs="+", type=Path, help="Run directories of checkpoints")
+    parser.add_argument("--episodes", type=int, default=512)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--enemies",
+        nargs="+",
+        default=[None],
+        choices=["heuristic", "passive", "smax", "weakest"],
+        help="Enemy modes to evaluate against, the run's own by default",
+    )
+    parser.add_argument(
+        "--synchronous", action="store_true", help="Without the perturbations the run trained with"
+    )
+    parser.add_argument(
+        "--baseline", action="store_true", help="Also the SMAX heuristic as the allies"
+    )
+    args = parser.parse_args()
+    rows = evaluate_runs(
+        args.runs, args.episodes, args.seed, args.enemies, args.synchronous, args.baseline
+    )
+    text = markdown(rows, args.episodes, args.synchronous)
+    path = new_recording_path(RESULTS_DIR / "combat", "evaluation", ".md")
+    path.write_text(text + "\n")
+    path.with_suffix(".json").write_text(json.dumps(rows, indent=2))
+    print(text)  # noqa: T201, the report
+    logger.info(f"Wrote {path}")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    main()

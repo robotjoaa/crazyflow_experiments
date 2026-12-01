@@ -100,7 +100,9 @@ docstring, so only the cases that deviate are listed here.
   trains on `combat/env.py`, the JaxMARL port of the pybullet SimpleCAAviary, with the scripts of
   `combat/baselines/`: MAPPO of JaxMARL v0.2.0 and GPAE, vendored with only the environment swapped
   and excluded from ruff. The configs are `combat/config/`, the wandb runs (offline by default) go
-  to `results/wandb`. Every run directory in `saves/combat/` stores the actor as PyTorch
+  to `results/wandb`. `--preset NAME` (repeatable) merges `combat/config/presets/NAME.yaml` before the
+  `KEY=VALUE` overrides: `lab` sets the lab's drones and game (what `sim2real.load(run, hardware=True)`
+  requires), scenario presets such as `strong_1vs1` (map `lab_1vs1_strong`) stack on it. Every run directory in `saves/combat/` stores the actor as PyTorch
   `actor.th`, which `combat/torch_actor.py` (PyTorch only) runs outside JAX, e.g. in CrazySim, and
   `combat/weights.py` converts exactly to the flax parameters that `combat/policy.py` and
   `combat/render.py --checkpoint` use. The critic stays flax `critic.msgpack`.
@@ -116,8 +118,8 @@ docstring, so only the cases that deviate are listed here.
   extra hold only numpy, scipy, JAX and PyTorch), `lifecycle.Mission` takes the drones from their pads
   through the fight to their landing (dead drones retire to exit zones along the walls), and `backends/crazyflow.py` (and the ideal
   `backends/mock.py`) flies its setpoints with the env's physics (bit-identical to `CombatEnv`), `contract.py` refuses checkpoints
-  that do not fit, and `evaluate.py`, `sync_study.py` and `combat/lab_check.py` write their reports
-  to `results/combat/`. `combat/golden_reference.py` records `tests/data/combat_golden.npz`,
+  that do not fit, and `evaluate.py <run> [--baseline]` (a checkpoint's outcomes in its own env), `sync_study.py <run>`
+  and `combat/lab_check.py` write their reports to `results/combat/`. `combat/golden_reference.py` records `tests/data/combat_golden.npz`,
   bitwise digests of `CombatEnv` rollouts; a change to the game must pass
   `JAX_PLATFORMS=cpu ... golden_reference.py --check`, or be re-recorded on purpose. The digests
   hold only on the CPU platform that recorded them.
@@ -239,6 +241,7 @@ Evaluation scripts and tests that report such an error call these instead of com
 | `crazyflow_experiments/sysid/config_drones.toml` | Mass, pwm range, thrust curve and thrust limits of every drone model, one table per model, read by every experiment through `control.config.drone_params` |
 | `crazyflow_experiments/sysid/config_trajectories.toml` | The `[trajectory_sets]` of the identification flights |
 | `crazyflow_experiments/racing/config/track.toml` | Controller file, track layout, deployment checks |
+| `crazyflow_experiments/combat/config/drones.toml` | Parameters of the combat drones read by `combat/drone.py`: the cf2_cs model, measured overrides of the cf2x_L250 (mass, inertia, thrust scale) and the LED ring deck; `CombatEnv(drone_config=...)` reads another file of this layout |
 | `crazyflow_experiments/combat/maps/` | Unmodified copies of the SimpleCAAviary maps, obstacle presets and unit types of smaclike, and in `tracks/` of lsy_drone_racing's track configs and gate and obstacle models, which maps such as `level2_2vs3.json` name with `track` and `track_scale` |
 
 ## Code Style
