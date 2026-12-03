@@ -129,6 +129,7 @@ def manifest(path: Path | str | None, game: CombatGame, policy: str | None = Non
             "smax_scan_range": game.smax_scan_range,
             "setpoint_anchor": game.setpoint_anchor,
             "anchor_bound": game.anchor_bound,
+            "accel_limit": game.accel_limit,
             "episode_limit": game.episode_limit,
         },
         "map": game.map.name,

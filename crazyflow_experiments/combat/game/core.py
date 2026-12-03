@@ -93,6 +93,8 @@ class GameState:
         attack_point: Point each enemy attack-moves to, the map's or the spawn's, see `spawn.py`.
         ref_pos: The position reference the setpoints start from with `setpoint_anchor =
             "reference"`, advanced by every tick's commanded velocity. Unused otherwise.
+        ref_vel: The velocity the last tick commanded, which `accel_limit` changes by at most
+            `accel_limit / GAME_FREQ` per tick. Zero at the start, unused without the limit.
     """
 
     step: Array
@@ -114,6 +116,7 @@ class GameState:
     enemy_policy: heuristic.HeuristicState | None
     attack_point: Array
     ref_pos: Array
+    ref_vel: Array
 
 
 @pytree.dataclass
@@ -236,6 +239,7 @@ class CombatGame:
         smax_scan_range: float | None = None,
         setpoint_anchor: str = "measured",
         anchor_bound: float = 0.2,
+        accel_limit: float | None = None,
     ):
         """Build the rules of one map.
 
@@ -258,6 +262,13 @@ class CombatGame:
                 the reference and the drone, and the controller's position loop removes it.
             anchor_bound: Distance in m from the measured position beyond which the reference
                 jumps back to it, after a push, an ORCA swerve or a stall.
+            accel_limit: Largest acceleration in m/s^2 the setpoints ask for, None for none, as
+                the original. The commanded velocity then moves toward ORCA's by at most
+                `accel_limit / GAME_FREQ` per tick, and the setpoint's position advances by it,
+                so a drone with little thrust headroom is not told to reverse 0.8 m/s within one
+                tick, which saturates its motors and flips it (docs/Combat_Sim2Real_Plan.md,
+                2.4.2). The game's rules, ORCA, observations and lasers keep ORCA's velocity;
+                only what the drones are told to fly is smoothed. Dead drones hold at once.
 
         See `CombatEnv` for the options in full.
         """
@@ -280,6 +291,9 @@ class CombatGame:
         if anchor_bound <= 0:
             raise ValueError(f"Anchor bound {anchor_bound} must be positive")
         self.setpoint_anchor, self.anchor_bound = setpoint_anchor, anchor_bound
+        if accel_limit is not None and accel_limit <= 0:
+            raise ValueError(f"Acceleration limit {accel_limit} must be positive")
+        self.accel_limit = accel_limit
         if ticks_per_step < 1:
             raise ValueError(f"A step needs at least one tick, not {ticks_per_step}")
         self.ticks_per_step = ticks_per_step
@@ -364,6 +378,7 @@ class CombatGame:
             enemy_policy=None,
             attack_point=attack_point,
             ref_pos=unit_pos,
+            ref_vel=jnp.zeros_like(unit_pos),
         )
         if self.smax_enemies:
             state = state.replace(enemy_policy=self.heuristic_state(state, "enemy"))
@@ -500,7 +515,13 @@ class CombatGame:
         alive_after_laser = alive & (hp > 0)
 
         # 4. The setpoint of the tick. Live drones fly the ORCA velocity, dead ones hold
-        cmd_vel = jnp.where(alive_after_laser[:, None], new_vel, 0.0)
+        cmd_vel = new_vel
+        if self.accel_limit is not None:  # Toward ORCA's velocity by at most the limit
+            change = new_vel - state.ref_vel
+            norm = jnp.linalg.norm(change, axis=-1, keepdims=True)
+            step = self.accel_limit * self.dt
+            cmd_vel = state.ref_vel + change * jnp.minimum(1.0, step / jnp.maximum(norm, 1e-9))
+        cmd_vel = jnp.where(alive_after_laser[:, None], cmd_vel, 0.0)
         anchor, ref_pos = pos, state.ref_pos
         if self.setpoint_anchor == "reference":  # Start at the reference, unless it strayed
             far = jnp.linalg.norm(state.ref_pos - pos, axis=-1) > self.anchor_bound
@@ -539,6 +560,7 @@ class CombatGame:
             obs_collision=collision,
             obs_active=alive,
             ref_pos=ref_pos,
+            ref_vel=cmd_vel,
         )
         out = TickOutput(
             setpoint=setpoint,

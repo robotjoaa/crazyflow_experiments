@@ -180,3 +180,44 @@ def test_the_measured_anchor_ignores_the_reference(game: CombatGame):
     after, out = one_tick(game, state, [contract.STOP, contract.STOP])
     np.testing.assert_allclose(np.asarray(out.setpoint[:, :3]), POS, atol=1e-6)
     np.testing.assert_array_equal(np.asarray(after.ref_pos), np.asarray(state.ref_pos))
+
+
+@pytest.fixture(scope="module")
+def limited() -> CombatGame:
+    """The game whose setpoints ask for at most 3 m/s^2."""
+    return CombatGame("test_2vs3", enemy_policy_mode="passive", accel_limit=3.0)
+
+
+def test_the_acceleration_limit_ramps_the_commanded_velocity(limited: CombatGame):
+    """The commanded velocity moves toward ORCA's by at most `accel_limit / GAME_FREQ` a tick."""
+    state = started(limited, POS)
+    after, out = one_tick(limited, state, [contract.MOVE_EAST, contract.STOP])
+    cmd = np.asarray(out.setpoint[:, 3:6])
+    step = limited.accel_limit * limited.dt
+    assert np.linalg.norm(np.asarray(out.orca_vel[0])) > step  # The limit binds for the mover
+    np.testing.assert_allclose(np.linalg.norm(cmd[0]), step, rtol=1e-5)
+    np.testing.assert_allclose(
+        cmd[0] / step, np.asarray(out.orca_vel[0]) / np.linalg.norm(out.orca_vel[0]), atol=1e-5
+    )
+    np.testing.assert_allclose(np.asarray(after.ref_vel), cmd, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(out.setpoint[:, :3]), POS + cmd * limited.dt, atol=1e-6)
+
+
+def test_the_acceleration_limit_reaches_small_changes_and_stops_the_dead(limited: CombatGame):
+    """A change within the limit is taken whole, and a dead drone's command drops to zero at once."""
+    alive = jnp.ones(limited.n_units, bool).at[2].set(False)
+    hp = jnp.asarray(limited.map.hp, jnp.float32).at[2].set(0.0)
+    state = started(limited, POS, alive=alive, hp=hp)
+    _, out = one_tick(limited, state, [contract.STOP, contract.STOP])
+    near = out.orca_vel + 0.01  # Within one tick's change of ORCA's velocity
+    state = state.replace(ref_vel=jnp.asarray(near).at[2].set(0.5))
+    _, out = one_tick(limited, state, [contract.STOP, contract.STOP])
+    cmd = np.asarray(out.setpoint[:, 3:6])
+    np.testing.assert_allclose(cmd[[0, 1]], np.asarray(out.orca_vel)[[0, 1]], atol=1e-6)
+    np.testing.assert_array_equal(cmd[2], 0.0)
+
+
+def test_the_acceleration_limit_must_be_positive():
+    """A limit of zero would never move."""
+    with pytest.raises(ValueError, match="Acceleration limit"):
+        CombatGame("test_2vs3", accel_limit=0.0)

@@ -111,7 +111,7 @@ docstring, so only the cases that deviate are listed here.
   simulator, on measured `pos`, `vel`, `quat`; `CombatEnv` is that game plus Crazyflow and delegates
   the game's attributes. `CombatEnv` options `drone_model` (`cf2x_L250`), `led_ring`, `dr_*`, `obs_noise`,
   `telemetry_delay`, `cmd_delay`, `tick_jitter` and `controller_mass` are opt-in physics for the real
-  drones, `setpoint_anchor="reference"` an opt-in game option against drift, and the
+  drones, `setpoint_anchor="reference"` and `accel_limit` opt-in game options against drift and flips, and the
   `lab_*` maps are the 5 x 4 x 3 m lab arena. `combat/sim2real/` holds the deployment side:
   `sim2real.load(run)` (or `sim2real.make(map, policy="smax")` without a checkpoint) gives a `CombatAgent` that plays the game on `Snapshot`s of measured drones
   (`docs/Sim2Real_Quickstart.md`; the lean `combat-deploy` environment and the `combat-runtime`

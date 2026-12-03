@@ -311,14 +311,71 @@ cf2_cs. Slower units help but do not cure it (SMAX allies against heuristic enem
 | ally / enemy crashes per episode | 0.45 / 0.29 | 0.19 / 0.12 | 0.09 / 0.07 |
 | motor commanded at its limit | 32 % | 20 % | 18 % |
 
-To settle before training the lab checkpoints:
+**Mechanism (traced 2026-12-02, `plots/combat/thrust_headroom.png`).** All 202 crashes in 96
+episodes of lab_2vs2 are flips (tilt 90–170°), never a drone sinking level into the floor. The
+sequence is the same each time: a turn or a dive takes vertical thrust, the drone falls faster than
+commanded (−1.0 against −0.5 m/s), the controller brakes, and all four motors are commanded at
+their limit while the real rotor speeds lag behind (spin-up). With every motor at full, none can
+push harder to hold the attitude: the next tilt correction is not met, the drone passes 60–90° in a
+tenth of a second, the controller then cuts the motors (thrust now points sideways or down) and the
+drone falls at 3–4 m/s. The firmware's `powerDistributionCap`, which lowers all motors together to
+keep their differences, was tested in place of Crazyflow's per-motor clip: no change (ally crashes
+0.449 against 0.445 per episode), because once all four are saturated there is no difference to
+keep. So this is not a simulator artifact of the mixing; it is the margin itself.
 
-1. **Measure the real thrust** of a ringed drone (thrust stand, `sysid/extract_thrust_from_video.py`,
-   or the climb of a sysid flight). If it is well above 0.12 N per motor, correct the model, and
-   much of this goes away. If it is right, the real drones will flip as these do.
-2. **Lower the lab units' speed** (a lab unit type with 0.55–0.65 m/s; ORCA needs more than 0.5).
-3. Possibly **limit the setpoint's acceleration** (ramp the commanded velocity), the remaining lever
-   if the thrust is what the model says.
+**The setpoints are valid, the drone cannot fly them (verified 2026-12-02).** Up to the crash the
+setpoints are finite, their quaternions unit, their speed ≤ 0.8 m/s and yaw rate ≤ 57 °/s. What
+they ask for is the problem: the commanded velocity jumps by up to 0.8 m/s from one 1/30 s tick to
+the next (asked acceleration median 3.1, p95 12.8, max 19.7 m/s²), while a ringed L250 has 3.5 m/s²
+upward. The same game on stronger drones crashes far less (ally crashes per episode: ringed L250
+0.445, no ring 0.414, thrust × 1.2 0.121, × 1.4 0.176, cf2_cs 0.004), and one crash replayed
+open loop with every other drone parked flips the same way and hits the floor 0.04 s earlier than
+in the game (`results/combat/crash_ringed_L250_alone.mp4`), so neither other drones nor downwash
+are involved. A pure vertical reversal (0.8 m/s down to 0.8 m/s up) saturates the motors but stays
+level; the flips need a turn and a hard climb together.
+
+**Decided: `accel_limit` (built 2026-12-02).** `CombatGame(accel_limit=a)` moves each tick's
+commanded velocity toward ORCA's by at most `a / GAME_FREQ` (in norm) and advances the setpoint's
+position by it; ORCA, observations, lasers and rules keep ORCA's velocity, dead drones hold at once.
+Off by default (golden fixture unchanged); the `lab` preset sets 3.0 m/s². Outside the checkpoint
+contract, so a run trained without it loads with `sim2real.load(run, accel_limit=3.0)`
+(lab_2vs2, SMAX allies vs heuristic, ringed L250 under C, 256 episodes):
+
+| `accel_limit` (m/s²) | none | 6 | 4 | 3 | 2 |
+|---|---|---|---|---|---|
+| ally / enemy crashes per episode | 0.445 / 0.293 | 0.234 / 0.184 | 0.074 / 0.059 | 0.008 / 0.008 | 0 / 0 |
+| won | 31.6 % | 31.2 % | 29.3 % | 36.3 % | 32.8 % |
+| closest approach | 0.15 m | 0.30 m | 0.27 m | 0.32 m | 0.34 m |
+
+The trained `mappo_lab_1vs1_strong` run (trained without the limit) wins 98.8 % with 0.012 ally
+crashes per episode without it, and 100 % with no crash at 4, 3 and 2 m/s².
+
+**ORCA and the limit (checked 2026-12-03).** The limited command is no longer ORCA's pick, so it
+can leave ORCA's planes. Replaying every tick's ORCA planes (lab_2vs2, SMAX allies, 64 episodes,
+planes rebuilt as ORCA builds them, violation depth in m/s beyond a plane):
+
+| | no limit | `accel_limit` 3 |
+|---|---|---|
+| command deeper than ORCA's pick, drone planes | 0 (identical) | 0.85 % of drone-ticks, extra depth median 0.016, p95 0.19, max 0.63 m/s |
+| the same, wall planes | 0 | 0.51 %, median 0.008, p95 0.17, max 0.34 m/s |
+| flown velocity outside drone planes | 6.4 %, p95 depth 0.48 m/s | 4.5 %, p95 depth 0.24 m/s |
+| flown velocity outside wall planes | 18.7 % | 11.4 % |
+| closest surface gap of two drones; 1st percentile | 0.006 m; 0.150 m | 0.035 m; 0.145 m |
+| inside ORCA's padded radius (+0.1 m) | 0.26 % of pair-ticks | 0.18 % |
+| bodies overlapping | never | never |
+
+ORCA's guarantee never held for the drones as such: the planes assume the drone flies the picked
+velocity at once, and the flown velocity already left them in 6.4 % of ticks without the limit,
+deeper than the limit adds. ORCA rebuilds its planes every tick from the measured velocity, so the
+limit's deviation is corrected the next tick like the controller's lag. With the limit the flown
+velocities violate less and the drones come no closer. If a guarantee on the command is wanted,
+ORCA can choose only among candidates within `accel_limit · dt` of the last command (an
+acceleration-feasible ORCA), not built.
+
+Still to do: **measure the real thrust** of a ringed drone (L2: thrust stand,
+`sysid/extract_thrust_from_video.py`). `thrust_scale` in `drones.toml` takes the measured ratio to
+the model's 0.12 N per motor; it is a measurement, not a tuning knob. F4 checks the limit on the
+real drones.
 
 The hardware checkpoints train with `spawn_mode = map`, the fixed start poses the first flights
 use. The map mode's start offsets (±0.1 m in x and y, ±0.5 rad yaw, `env.INIT_NOISE`) and
@@ -651,7 +708,7 @@ and the firmware track (F) run in parallel with the software track.
 | --- | --- | --- | --- |
 | 0 | **Freeze the contract** — *done 2026-11-28* | `combat/golden_reference.py` → `tests/data/combat_golden.npz` (2.8 MB): 9 configurations (level2 2 vs 2 with every enemy mode, 1 and 6 ticks per step, a random spawn, test_2vs3 heuristic and smax), 20 episodes of 30 s each, allies mixing the SMAX heuristic with 25 % random available actions. Per tick drone state (pos, vel, quat, ang_vel, rotor_vel) and game state (hp, cooldown, alive, target, unit and observation poses, collision flags), per decision actions, obs, avail, world state, reward, done. Bitwise digests per decision and per field, full arrays of episode 0. Recorded on the CPU, valid on that platform only. `combat/game/contract.py` owns the rates, action IDs, heading-frame directions and feature layouts, and `env.py`, `geometry.py`, `maps.py`, `drone.py` import them from it. Tests: `test_combat_contract.py`, `test_combat_golden.py` (`COMBAT_GOLDEN_FULL=1` for all 9). | Passed: a second recording reproduces every digest, so does the env after the contract wiring, and the combat suite passes (201 tests). Episodes include wins, losses, draws and 1.6–3.5 deaths each. The setpoint is not recorded directly, since the env does not expose it. It is covered through the next tick's drone state and `obs_pos` (ORCA's velocity), and milestone 1 adds `TickOutput.setpoint` to the fixture. |
 | 1 | **Extract `combat/game`** — *done 2026-11-28* | `combat/game/core.py`: `GameState`, `Decision`, `TickOutput` and `CombatGame` (the rule methods moved verbatim from `env.py`), `state_setpoint` and `park_spots` moved from `drone.py`. `CombatEnv` rebuilt on them, `avoid` mask defaulting to `alive`, `step_record` for the tick outputs. Golden fixture re-recorded with the setpoints (`tick/setpoint`, `pref_vel`, `pref_yaw_rate`, `orca_vel`, `attacking`), 3.5 MB. Tests: `test_combat_game.py`. | Passed: the refactored env reproduces the milestone 0 fixture bit for bit (9 configurations), and the re-recording leaves all 21 old fields of every episode unchanged. Combat suite passes. Steps/s on the GPU (128 envs): 38,819 → 38,766 (level2), 6,858 → 6,862 (6 ticks), 34,138 → 34,216 (test_2vs3), within noise. The core imports no crazyflow, jaxmarl, mujoco or torch. |
-| 2 | **cf2x_L250 and domain randomization** — *built 2026-11-28, C added 2026-11-29* | `drone_model`, `led_ring`, `dr_*`, `obs_noise`, `telemetry_delay`, `cmd_delay`, `tick_jitter` in `CombatEnv` (2.4), all opt-in. `arena` maps and `lab_1vs1`, `lab_2vs1`, `lab_2vs2` (5 × 4 × 3 m, empty, walls as planes, `least_violation`, `DRONE` units, factions 3.6 m apart at 1.5 m). `lab_check.py` → `results/combat/lab_check.md`. Tests: `test_combat_physics.py`. | Passed: defaults bit-identical to the golden fixture (9 configurations), every option tested. No motor reaches its limit in the single manoeuvres of `lab_check.py`, but in combat the commanded motors do (2.4.2). Sinking (2.4.1) solved with C (`controller_mass`, `setpoint_anchor`). **Open (2.4.2): thrust headroom of the ringed L250, crashes on the lab maps.** The sysid comparison with a real flight is still to do. |
+| 2 | **cf2x_L250 and domain randomization** — *built 2026-11-28, C added 2026-11-29* | `drone_model`, `led_ring`, `dr_*`, `obs_noise`, `telemetry_delay`, `cmd_delay`, `tick_jitter` in `CombatEnv` (2.4), all opt-in. `arena` maps and `lab_1vs1`, `lab_2vs1`, `lab_2vs2` (5 × 4 × 3 m, empty, walls as planes, `least_violation`, `DRONE` units, factions 3.6 m apart at 1.5 m). `lab_check.py` → `results/combat/lab_check.md`. Tests: `test_combat_physics.py`. | Passed: defaults bit-identical to the golden fixture (9 configurations), every option tested. No motor reaches its limit in the single manoeuvres of `lab_check.py`, but in combat the commanded motors do (2.4.2). Sinking (2.4.1) solved with C (`controller_mass`, `setpoint_anchor`). Thrust headroom of the ringed L250 (2.4.2) handled by `accel_limit` 3 m/s² in the `lab` preset, real thrust still to measure. The sysid comparison with a real flight is still to do. |
 | 3 | **`CombatAgent`, Crazyflow backend, synchronization study** — *done 2026-11-28* | `sim2real/`: `types.py` (`Snapshot`, `StartPoses`, `TickResult`), `contract.py` (`game_for`, `check`, `manifest`), `policies.py` (PyTorch and flax actors, SMAX heuristic, script), `agent.py` (`CombatAgent`), `backends/crazyflow.py` (the env's physics and perturbations, no game), `evaluate.py`, `sync_study.py` → `results/combat/sync_study.md`. Tests: `test_combat_agent.py`. | Passed: the agent on the backend reproduces `CombatEnv` bit for bit, with the 5 Hz MAPPO checkpoint for all 107 decisions of an episode (PyTorch and flax actors alike) and with SMAX allies, also under the hardware model with every deterministic perturbation. Agent tick 1 ms median, 2–5 ms p99 on the CPU. Study (3.6.1): telemetry age, jitter and noise do not matter; command delay does, from 33 ms for GPAE and at 100 ms for MAPPO. |
 | P | **Importable runtime package** — *done 2026-11-29* | `sim2real.load(run, seed, hardware, ids)`, `load_actor`, `CrazyflowBackend.from_run`, `AgentSpec`/`UnitSpec`, `Snapshot.from_arrays`, `agent.snapshot_from`, `reset(snapshot[, start])`, `step` (alias `tick`), `InvalidSnapshot`, `API_VERSION` 1.0 in the manifest. `sim2real.make(map, policy="smax" | "stop" | actions | Policy)` for agents without a checkpoint, the `Policy` protocol, and a manifest that names the policy and the game options. `flax.struct` replaced by `game/pytree.py`, so the runtime needs numpy, scipy, JAX and PyTorch only. `combat-runtime` extra and package data in `pyproject.toml`; `combat-deploy` environment (`train`/`runtime` features, the `combat` environment unchanged). `examples/own_loop.py`, `examples/replay_in_crazyflow.py`, `docs/Sim2Real_Quickstart.md`. Tests: `test_combat_runtime.py`, `test_combat_deploy.py`. | Passed: `combat-deploy` holds no crazyflow, jaxmarl, mujoco, CUDA or flax, imports the package and runs the own-loop example to the end of an episode. The quick-start loop reproduces `CombatEnv` bit for bit. Bad snapshots are refused, naming the drone, with the agent unchanged. A built wheel carries the 37 map files. All 10 golden configurations reproduce. |
 | L | **Lab characterization** (lab track, before 4, see 6.1) | Weights, thrust curves, sysid flights, mocap noise and coverage, radio latency of the real drones, written into `lab_drones.toml`. | Every simulation parameter the lab checkpoints train with (2.4) is a measured value with its spread, not a guess. 2.4.2 decided. |
@@ -660,7 +717,7 @@ and the firmware track (F) run in parallel with the software track.
 | 6 | **Live mocap, shadow mode** | NatNet receiver (parser or `motioncapture`), calibration from CrazySim's 3-point method in a file, frame timestamps, `MocapShadowBackend`. Drones carried by hand, the game and the actor run, nothing is sent. | Axis and yaw sign checked with known translations and rotations. Lost body detected within the configured age. Frame rate and latency measured. |
 | 7 | **Runtime, mock hardware, cflib bench (propellers off)** | `runtime.py` (monotonic deadlines, skipped slots), `MockBackend` with fault injection, `safety.py` latches. Then `CflibBackend`: param setup as `deploy/crazyflie.py`, extpose forwarding, one EKF log block with `vel` + `quat` + battery, full-state setpoints with the yaw rate converted once, high-level land, emergency stop, LED parameters. | Mock fault tests: slow policy, stale pose, stale telemetry, duplicate or out-of-order frames, queue overflow, viewer crash, abort, expired setpoints never re-sent. Bench: radio budget per Crazyradio (setpoints 30 Hz, extpose, log), the drone-to-radio assignment for 2 and 4 drones, the firmware's setpoint timeout on this firmware, send-to-echo latency (feeds the study), E-stop with the host process killed. |
 | F | **Combat LED firmware** — *sources written 2026-11-29* | `combat/firmware/`: modified `ledring12.c` (effect 19, `combatEffect`), new `combat.c` (`combat` parameter group), `Kbuild`, `combat_led.diff` and a README (GPL-3.0, as the firmware). For the lab's firmware, the CrazySim fork at `6a4d2d00` (`combat_led.diff`); the same change against upstream `d794c5ca` (`combat_led_upstream_d794c5ca.diff`, applies to releases 2025.12, 2026.04, 2026.08). | Done here: host syntax check of `combat.c`, host test of `combatEffect` (LED counts, 1 o'clock first, both orientations, 150 ms flash). Left: build on `6a4d2d00`, flash one drone, bench test: team colours, `n_on` for hp = 1, 2/3, 1/2, 1/12, 0, the arc's direction, `ledHeading` against body +x, a flash per `attackCount` change. |
-| 8a | **Lifecycle in simulation** — *done 2026-11-29* | `sim2real/lifecycle.py`: `Mission`, `Phase` (GROUNDED, TAKEOFF, HOLD, ACTIVE, RETIRING, LANDING, LANDED, FAULT_LANDING, CRASHED), `LifecycleConfig`, exit zones along the walls chosen away from the drones in the air, retiring drones on their own ORCA3D, `agent.step(snapshot, avoid=airborne)` so the game keeps clear of them. `backends/mock.py` (ideal drones, `stale`/`stuck`/`push`), `CrazyflowBackend.reset(on_pads=True)` and `fly(setpoint, park=None)`. `examples/mission_in_crazyflow.py`. Tests: `test_combat_lifecycle.py`. | Passed: every transition and fault path in tests (nominal, invalid measurement, geofence, crash with and without abort, retire timeout, takeoff timeout, operator abort); six Crazyflow missions of the lab drones under C end with every drone on the floor, closest approach in the air 0.36–0.48 m (radii sum 0.3 m). Floor crashes of the L250 still happen in the fight (2.4.2). |
+| 8a | **Lifecycle in simulation** — *done 2026-11-29* | `sim2real/lifecycle.py`: `Mission`, `Phase` (GROUNDED, TAKEOFF, HOLD, ACTIVE, RETIRING, LANDING, LANDED, FAULT_LANDING, CRASHED), `LifecycleConfig`, exit zones along the walls chosen away from the drones in the air, retiring drones on their own ORCA3D, `agent.step(snapshot, avoid=airborne)` so the game keeps clear of them. `backends/mock.py` (ideal drones, `stale`/`stuck`/`push`), `CrazyflowBackend.reset(on_pads=True)` and `fly(setpoint, park=None)`. `examples/mission_in_crazyflow.py`. Tests: `test_combat_lifecycle.py`. | Passed: every transition and fault path in tests (nominal, invalid measurement, geofence, crash with and without abort, retire timeout, takeoff timeout, operator abort); six Crazyflow missions of the lab drones under C end with every drone on the floor, closest approach in the air 0.36–0.48 m (radii sum 0.3 m). Floor crashes of the L250 in the fight are gone with `accel_limit` (2.4.2). |
 | 8b | **Lifecycle on the bench** (after 5, 6, 7) | 8a's `Mission` on the cflib backend, driven by the mocap of hand-held drones, propellers off: arming, motor cut-off on LANDED/CRASHED, the firmware landing for FAULT_LANDING. | Every transition and fault path observed in the log: pose loss, telemetry loss, radio loss, geofence, low battery, abort. Hand-over refuses a drone outside its tolerance. |
 | 9 | **Supervised non-combat flight, one drone** | Propellers on, low speed, empty arena. (a) takeoff, hover, land. (b) scripted moves and turns through `CombatAgent` (`stop` policy, no enemies). (c) mocap loss at low height. | Tracking error vs. the Crazyflow backend on the same action sequence (`utils/errors.py`). Measured latency and skew match the values used in the study. No unhandled fault. |
 | 10 | **1 vs 1, physical ally against a simulated enemy** (staging) | `HybridBackend` on `lab_1vs1`: the enemy is a Crazyflow drone under the heuristic, the physical drone flies the 1 vs 1 checkpoint. | Episodes end with no safety event. Win/loss and crash rates are consistent with the perturbed sim run. |

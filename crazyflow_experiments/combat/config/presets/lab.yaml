@@ -12,6 +12,7 @@ ENV_KWARGS:
   led_ring: true
   controller_mass: nominal # Set ctrlMel.mass of every drone to the same flying mass
   setpoint_anchor: reference # Option C against drift (section 2.4.1)
+  accel_limit: 3.0 # m/s^2 the setpoints ask for at most, against flips (section 2.4.2)
   drone_config: null # measure: a copy of config/drones.toml with the weighed mass and thrust_scale
   dr_mass: 0.05
   dr_inertia: 0.05

@@ -626,6 +626,7 @@ def main(
     spawn_mode: str | None = None,
     ticks_per_step: int | None = None,
     views: list[str] | None = None,
+    accel_limit: float | None = None,
 ):
     """Roll out episodes with a scripted or trained ally policy and write videos of every episode.
 
@@ -639,6 +640,7 @@ def main(
         orca_fallback=orca_fallback,
         spawn_mode=spawn_mode,
         ticks_per_step=ticks_per_step,
+        accel_limit=accel_limit,
     )
     if checkpoint is None:
         env = CombatEnv(map_name or "test_2vs3", **{k: v for k, v in overrides.items() if v})
@@ -661,6 +663,7 @@ def main(
     name = f"render_{map_name}_{policy}" + ("" if enemies == "heuristic" else f"_vs_{enemies}")
     name += "" if orca_fallback is None else f"_{orca_fallback}"
     name += "" if env.spawn is None else f"_{env.spawn_mode}"
+    name += "" if env.accel_limit is None else f"_accel{env.accel_limit:g}"
     for episode in range(episodes):
         hidden = None if trained is None else trained.reset()
         memory = None
@@ -705,6 +708,9 @@ if __name__ == "__main__":
     parser.add_argument("--enemies", choices=ENEMY_POLICY_MODES, default=None)
     parser.add_argument("--spawn-mode", choices=SPAWN_MODES, default=None)
     parser.add_argument("--ticks-per-step", type=int, default=None, help="Game ticks per decision")
+    parser.add_argument(
+        "--accel-limit", type=float, default=None, help="Largest setpoint acceleration, m/s^2"
+    )
     parser.add_argument("--orca-fallback", choices=FALLBACKS, default=None)
     parser.add_argument("--views", nargs="+", choices=VIEWS, default=None, help="Videos to write")
     parser.add_argument("--seed", type=int, default=0)

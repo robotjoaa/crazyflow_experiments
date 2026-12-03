@@ -83,6 +83,9 @@ while True:
   mismatch. Game options outside the contract, such as `episode_limit`, can be overridden as
   keywords. `hardware=True` also requires what the real drones need (cf2x_L250 with the LED ring,
   a calibrated controller mass, the reference-anchored setpoint, 5 Hz decisions).
+- On the ringed cf2x_L250 the setpoints should ask for at most 3 m/s², or the drones flip in hard
+  turns: `lab`-preset runs carry `accel_limit: 3.0`, an older run takes it as an override,
+  `sim2real.load(run, hardware=True, accel_limit=3.0)` (plan 2.4.2).
 - `step` is one game tick. The actor decides every `spec.ticks_per_step` ticks (6, i.e. 5 Hz, for
   the hardware checkpoints), and the game turns the decision into new setpoints every tick from the
   current measurement. `result.decision` holds the observations, masks and actions on decision

@@ -213,6 +213,7 @@ class CombatEnv(MultiAgentEnv):
         drone_config: str | None = None,
         setpoint_anchor: str = "measured",
         anchor_bound: float = 0.2,
+        accel_limit: float | None = None,
     ):
         """Build the environment for one map.
 
@@ -281,6 +282,7 @@ class CombatEnv(MultiAgentEnv):
                 `config/drones.toml`.
             setpoint_anchor: `measured` or `reference`, see `CombatGame`.
             anchor_bound: Distance at which the reference re-anchors, see `CombatGame`.
+            accel_limit: Largest acceleration in m/s^2 the setpoints ask for, see `CombatGame`.
         """
         self.game = CombatGame(
             map_name,
@@ -294,6 +296,7 @@ class CombatEnv(MultiAgentEnv):
             smax_scan_range=smax_scan_range,
             setpoint_anchor=setpoint_anchor,
             anchor_bound=anchor_bound,
+            accel_limit=accel_limit,
         )
         if init_vel_noise < 0:
             raise ValueError(f"Initial velocity noise {init_vel_noise} must not be negative")
