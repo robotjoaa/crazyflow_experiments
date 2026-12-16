@@ -26,6 +26,10 @@ SMAX heuristic playing the allies in the same env:
     pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat python
         crazyflow_experiments/combat/sim2real/evaluate.py saves/combat/<run> [<run> ...]
         [--episodes 512] [--enemies heuristic smax weakest] [--synchronous] [--baseline]
+        [--accel-limit 3.0] [--accel-mode clip|orca] [--power-cap]
+
+`--accel-limit` and `--accel-mode` replace the run's setpoint acceleration limit, e.g. to fly a run
+trained without it as the lab drones will.
 
 The table goes to the console and, with a json of the same numbers, to `results/combat/`.
 """
@@ -42,6 +46,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from crazyflow_experiments.combat.game.core import ACCEL_MODES
 from crazyflow_experiments.combat.policy import TrainedPolicy, run_env
 from crazyflow_experiments.utils.paths import RESULTS_DIR, new_recording_path
 
@@ -199,6 +204,7 @@ def evaluate_runs(
     enemies: list[str | None],
     synchronous: bool,
     baseline: bool,
+    overrides: dict | None = None,
 ) -> dict[str, dict[str, float]]:
     """The summary of every run against every enemy mode, and of the heuristic if asked.
 
@@ -209,6 +215,7 @@ def evaluate_runs(
         enemies: Enemy modes, None for the run's own.
         synchronous: Evaluate without the perturbations the runs trained with.
         baseline: Add a row of the SMAX heuristic as the allies in each env.
+        overrides: CombatEnv options that replace the run's in every row, None for none.
 
     Returns:
         The summaries, keyed by row label.
@@ -216,9 +223,13 @@ def evaluate_runs(
     rows = {}
     for run in runs:
         for enemy in enemies:
-            overrides = {"enemy_policy_mode": enemy, **(SYNCHRONOUS if synchronous else {})}
-            env = run_env(run, **overrides)
+            options = {"enemy_policy_mode": enemy, **(SYNCHRONOUS if synchronous else {})}
+            env = run_env(run, **options, **(overrides or {}))
             label = f"{run.name} vs {env.enemy_policy_mode}"
+            if env.accel_limit is not None:
+                label += f", accel {env.accel_limit:g} m/s^2 {env.accel_mode}"
+            if env.power_cap:
+                label += ", firmware motor cap"
             rows[label] = summary(evaluate(env, AllyPolicy(env, run), episodes, seed))
             logger.info(f"{label}: {rows[label]}")
             if baseline:
@@ -266,9 +277,27 @@ def main():
     parser.add_argument(
         "--baseline", action="store_true", help="Also the SMAX heuristic as the allies"
     )
+    parser.add_argument(
+        "--accel-limit", type=float, default=None, help="Setpoint acceleration limit, m/s^2"
+    )
+    parser.add_argument("--accel-mode", choices=ACCEL_MODES, default=None)
+    parser.add_argument(
+        "--power-cap", action="store_true", default=None, help="Motors capped as the firmware does"
+    )
     args = parser.parse_args()
+    overrides = {
+        "accel_limit": args.accel_limit,
+        "accel_mode": args.accel_mode,
+        "power_cap": args.power_cap,
+    }
     rows = evaluate_runs(
-        args.runs, args.episodes, args.seed, args.enemies, args.synchronous, args.baseline
+        args.runs,
+        args.episodes,
+        args.seed,
+        args.enemies,
+        args.synchronous,
+        args.baseline,
+        {k: v for k, v in overrides.items() if v is not None},
     )
     text = markdown(rows, args.episodes, args.synchronous)
     path = new_recording_path(RESULTS_DIR / "combat", "evaluation", ".md")

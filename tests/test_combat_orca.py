@@ -187,3 +187,100 @@ def test_rejects_unknown_fallbacks():
     """Only the original's fallback and least violation exist."""
     with pytest.raises(ValueError, match="fallback"):
         lone_agent("random")
+
+
+STEP = 3.0 / 30  # accel_step of a 3 m/s^2 limit at 30 Hz
+
+
+def reaching(radius: list[float], obstacle: bool = False, walls: tuple | None = None) -> tuple:
+    """ORCA3D on the velocities within STEP of the last command, agents of speed 0.8."""
+    step = build_orca3d(
+        np.array(radius),
+        np.full(len(radius), 0.8),
+        np.zeros((1, 3)) if obstacle else np.zeros((0, 3)),
+        np.array([0.3]) if obstacle else np.zeros(0),
+        1 / 30,
+        tie_to_velocity=True,
+        fallback="least_violation",
+        walls=walls,
+        accel_step=STEP,
+    )
+    return jax.jit(step)
+
+
+def fly_reaching(step: tuple, pos: list, goal: list, vel: list, steps: int) -> tuple:
+    """Paths and commands of agents that fly their commands exactly, from the given velocities."""
+    pos, vel, goal = (jnp.asarray(x, jnp.float32) for x in (pos, vel, goal))
+    n = len(pos)
+    at_goal, collision, paths, cmds = jnp.zeros(n, bool), jnp.zeros(n, bool), [], []
+    for _ in range(steps):
+        vel, at_goal, collision = step(pos, vel, goal, jnp.ones(n, bool), at_goal, collision, vel)
+        pos = pos + vel / 30
+        paths.append(np.asarray(pos))
+        cmds.append(np.asarray(vel))
+    return np.array(paths), np.array(cmds)
+
+
+def test_reaching_changes_the_velocity_by_at_most_the_step():
+    """From rest the agent speeds up by STEP a tick to its preferred speed, and no faster."""
+    _, cmds = fly_reaching(reaching([0.15]), [[0, 0, 2]], [[3, 0, 2]], [[0, 0, 0]], 20)
+    changes = np.linalg.norm(np.diff(cmds[:, 0], axis=0, prepend=0.0), axis=-1)
+    assert changes.max() <= STEP + 1e-4
+    np.testing.assert_allclose(
+        np.linalg.norm(cmds[:, 0], axis=-1)[[0, 7, -1]], [0.1, 0.8, 0.8], atol=1e-4
+    )
+
+
+def test_reaching_avoids_a_head_on_drone_and_an_obstacle():
+    """Two agents meeting head-on at full speed pass apart, and an agent clears an obstacle."""
+    paths, cmds = fly_reaching(
+        reaching([0.15, 0.15]),
+        [[-1.5, 0, 2], [1.5, 0, 2]],
+        [[3, 0, 2], [-3, 0, 2]],
+        [[0.8, 0, 0], [-0.8, 0, 0]],
+        120,
+    )
+    assert np.linalg.norm(paths[:, 0] - paths[:, 1], axis=-1).min() > 0.3  # Radii sum
+    assert np.linalg.norm(np.diff(cmds, axis=0), axis=-1).max() <= STEP + 1e-4
+    path, _ = fly_reaching(
+        reaching([0.15], obstacle=True), [[-2, 0, 0]], [[2, 0, 0]], [[0.8, 0, 0]], 150
+    )
+    assert np.linalg.norm(path[:, 0], axis=-1).min() > 0.45  # Radius and obstacle radius
+    assert path[-1, 0, 0] > 1.5  # And goes on to its goal
+
+
+def test_reaching_slows_skipped_agents_and_stops_inactive_ones():
+    """An agent in collision slows by STEP toward rest, an inactive one stops at once."""
+    step = reaching([0.15, 0.15])
+    pos = jnp.asarray([[-1, 0, 2], [1, 0, 2]], jnp.float32)
+    last = jnp.asarray([[0.8, 0, 0], [0.8, 0, 0]], jnp.float32)
+    collision = jnp.asarray([True, False])
+    vel, _, _ = step(pos, last, pos + 1, jnp.ones(2, bool), jnp.zeros(2, bool), collision, last)
+    np.testing.assert_allclose(np.asarray(vel[0]), [0.7, 0, 0], atol=1e-4)
+    vel, _, _ = step(
+        pos, last, pos + 1, jnp.asarray([True, False]), jnp.zeros(2, bool), jnp.zeros(2, bool), last
+    )
+    np.testing.assert_array_equal(np.asarray(vel[1]), 0.0)
+
+
+def test_reaching_needs_the_last_command():
+    """The last command is required with accel_step, and refused without it."""
+    with pytest.raises(ValueError, match="last_cmd"):
+        reaching([0.15])(
+            jnp.zeros((1, 3)),
+            jnp.zeros((1, 3)),
+            jnp.ones((1, 3)),
+            jnp.ones(1, bool),
+            jnp.zeros(1, bool),
+            jnp.zeros(1, bool),
+        )
+    with pytest.raises(ValueError, match="last_cmd"):
+        lone_agent()(
+            jnp.zeros((1, 3)),
+            jnp.zeros((1, 3)),
+            jnp.ones((1, 3)),
+            jnp.ones(1, bool),
+            jnp.zeros(1, bool),
+            jnp.zeros(1, bool),
+            jnp.zeros((1, 3)),
+        )

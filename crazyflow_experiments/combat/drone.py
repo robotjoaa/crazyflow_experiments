@@ -33,6 +33,15 @@ The parameters of the cf2_cs model, of the LED ring and the measured overrides o
 come from `config/drones.toml`, read into a `DroneConfig` by `load_config`. Every function that
 uses them takes a `config`, the default file's if none; the module constants such as `KF` or
 `LED_RING_MASS` are the default file's values.
+
+Crazyflow's Mellinger clips each motor's PWM on its own, as pybullet's DSLPIDControl does. A motor
+at its top then loses the torque the others still make, and the drone tilts away. `power_cap=True`
+limits the motors as the Crazyflie firmware does instead (`powerDistributionCap` of
+`power_distribution_quadrotor.c`): when a motor asks for more than the maximum, all four drop by the
+excess, which gives up thrust but keeps the torque, and only then is each raised to the minimum. The
+minimum is the firmware's too, an idle thrust of zero (`motorPowerSet.idleThrust`), rather than
+Crazyflow's lowest PWM: a motor may be cut off entirely and coast down at the rate of its rotor
+dynamics.
 """
 
 from __future__ import annotations
@@ -47,6 +56,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from crazyflow.control import Control
+from crazyflow.control.mellinger import control_attitude2force_torque
+from crazyflow.control.transform import motor_force2rotor_vel
 from crazyflow.dynamics import Dynamics
 from crazyflow.sim import Sim
 from crazyflow.sim.pipeline import replace_fn
@@ -310,6 +321,7 @@ def build_sim(
     device: str = "cpu",
     model: str = "cf2_cs",
     config: DroneConfig = DEFAULT,
+    power_cap: bool = False,
 ) -> Sim:
     """A Crazyflow sim of cf2_cs or cf2x_L250 drones under Mellinger state control.
 
@@ -323,6 +335,9 @@ def build_sim(
         model: `cf2_cs`, the drone of SimpleCAAviary, or `cf2x_L250`, Crazyflow's brushed
             Crazyflie with the measured values of `config` where it gives them.
         config: The drone parameters, `config/drones.toml` by default.
+        power_cap: Limit the motors as the Crazyflie firmware does, all four lowered by the excess
+            of the highest rather than clipping each, down to an idle thrust of zero, see the module
+            docstring.
 
     Returns:
         The sim, with its default data holding the model's parameters.
@@ -356,6 +371,8 @@ def build_sim(
         if l250.thrust_scale is not None:
             params = params.replace(rpm2thrust=params.rpm2thrust * l250.thrust_scale)
         sim.data = sim.data.replace(params=params)
+        if power_cap:
+            firmware_motor_limits(sim)
         sim.build_step_fn()
         sim.build_default_data()
         return sim
@@ -418,9 +435,103 @@ def build_sim(
     clip = functools.partial(clip_rotor_vel_cmd, lower=c.rpm_min, upper=c.rpm_max)
     replace_fn(sim.step_pipeline, clip, "clip_rotor_vel_cmd")
     replace_fn(sim.step_pipeline, clip_floor_pos, "clip_floor_pos")
+    if power_cap:
+        firmware_motor_limits(sim)
     sim.build_step_fn()
     sim.build_default_data()
     return sim
+
+
+UNCAPPED = 1e3  # Factor on the PWM range that lifts Crazyflow's clip out of reach
+
+
+def firmware_motor_limits(sim: Sim):
+    """Limit the sim's motors as the firmware does: `capped_attitude_controller`, idle thrust zero.
+
+    The lowest PWM, the lowest motor force of the force-torque stage and the lowest rotor command
+    all drop to those of zero thrust. Changes `sim` in place; its step function must be rebuilt.
+    """
+    controls = sim.data.controls
+    attitude, force_torque = controls.attitude.params, controls.force_torque.params
+    attitude = dict(attitude, pwm_min=jnp.zeros_like(attitude["pwm_min"]))
+    force_torque = dict(force_torque, thrust_min=jnp.zeros_like(force_torque["thrust_min"]))
+    controls = controls.replace(
+        attitude=controls.attitude.replace(params=attitude),
+        force_torque=controls.force_torque.replace(params=force_torque),
+    )
+    sim.data = sim.data.replace(controls=controls)
+    rpm2thrust = np.asarray(force_torque["rpm2thrust"], np.float64).reshape(-1)[-3:]
+    idle = float(motor_force2rotor_vel(np.zeros(1), rpm2thrust)[0])  # Rotor speed of zero thrust
+    clip = sim.step_pipeline["clip_rotor_vel_cmd"]
+    clip = functools.partial(clip.func, **{**clip.keywords, "lower": idle})
+    replace_fn(sim.step_pipeline, clip, "clip_rotor_vel_cmd")
+    replace_fn(sim.step_pipeline, capped_attitude_controller, "attitude_controller")
+
+
+def capped_attitude_controller(data: SimData) -> SimData:
+    """Crazyflow's Mellinger attitude stage with the firmware's motor cap instead of its clip.
+
+    The stock stage runs on a PWM range widened by `UNCAPPED`, which maps PWM to force as the true
+    range does but never clips, and `cap_motors` then limits the motors of its output.
+    """
+    attitude = data.controls.attitude
+    p = attitude.params
+    wide = dict(
+        p,
+        pwm_min=-UNCAPPED * p["pwm_max"],
+        pwm_max=UNCAPPED * p["pwm_max"],
+        thrust_max=UNCAPPED * p["thrust_max"],
+    )
+    controls = data.controls.replace(attitude=attitude.replace(params=wide))
+    data = control_attitude2force_torque(data.replace(controls=controls))
+    controls = data.controls
+    ft = controls.force_torque
+    keys = ("pwm_min", "pwm_max", "thrust_max", "L", "thrust2torque", "mixing_matrix")
+    cmd = cap_motors(ft.staged_cmd, **{k: p[k] for k in keys})
+    return data.replace(
+        controls=controls.replace(
+            attitude=controls.attitude.replace(params=p), force_torque=ft.replace(staged_cmd=cmd)
+        )
+    )
+
+
+def cap_motors(
+    cmd: Array,
+    pwm_min: Array,
+    pwm_max: Array,
+    thrust_max: Array,
+    L: Array,  # noqa: N803, Crazyflow's name
+    thrust2torque: Array,
+    mixing_matrix: Array,
+) -> Array:
+    """Collective force and torques of the motors limited as `powerDistributionCap` limits them.
+
+    Every motor drops by the excess of the highest over `pwm_max`, then each is raised to `pwm_min`.
+    Motors that are all off stay off, as in Crazyflow. Idempotent: a command within the range passes
+    unchanged.
+
+    Args:
+        cmd: Force (N) and torques (Nm) with shape (..., 4), Mellinger's `force_torque` command.
+        pwm_min: Lowest PWM of a running motor.
+        pwm_max: Highest PWM.
+        thrust_max: Force of a motor at `pwm_max` in N.
+        L: Arm length in m.
+        thrust2torque: Yaw torque per motor force in m.
+        mixing_matrix: Crazyflow's mixing matrix with shape (3, 4).
+
+    Returns:
+        The limited force and torques with shape (..., 4).
+    """
+    arm = jnp.stack([L, L, thrust2torque])
+    force, torque = cmd[..., :1], cmd[..., 1:]
+    motor = ((torque / arm) @ mixing_matrix + force) / 4  # Inverse of the stock mixing below
+    pwm = motor / thrust_max * pwm_max
+    excess = jnp.maximum(jnp.max(pwm, axis=-1, keepdims=True) - pwm_max, 0.0)
+    idle = jnp.all(pwm == 0, axis=-1, keepdims=True)
+    pwm = jnp.where(idle, 0.0, jnp.maximum(pwm - excess, pwm_min))
+    motor = pwm / pwm_max * thrust_max
+    torque = (mixing_matrix @ motor[..., None])[..., 0] * arm
+    return jnp.concatenate([jnp.sum(motor, axis=-1, keepdims=True), torque], axis=-1)
 
 
 def clip_rotor_vel_cmd(data: SimData, lower: float = RPM_MIN, upper: float = RPM_MAX) -> SimData:

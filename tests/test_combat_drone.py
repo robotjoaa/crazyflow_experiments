@@ -120,3 +120,84 @@ def test_parked_drones_hover_in_their_spots():
     )
     np.testing.assert_allclose(np.asarray(states.pos[0, 0]), spot, atol=1e-3)
     np.testing.assert_allclose(np.asarray(states.vel[0, 0]), 0.0, atol=1e-3)
+
+
+def test_cap_lowers_every_motor_by_the_excess():
+    """The firmware's cap: all motors drop by the highest one's excess, then each meets the minimum."""
+    params = drone.build_sim(1, 1, model="cf2x_L250").data.controls.attitude.params
+    T, P, L, c, M = (
+        params[k] for k in ("thrust_max", "pwm_max", "L", "thrust2torque", "mixing_matrix")
+    )
+    arm = jnp.stack([L, L, c])
+
+    def cmd(pwm: list) -> jnp.ndarray:
+        f = jnp.asarray(pwm, jnp.float32) / P * T
+        return jnp.concatenate([f.sum(keepdims=True), (M @ f) * arm])
+
+    def capped(pwm: list) -> np.ndarray:
+        out = drone.cap_motors(cmd(pwm), params["pwm_min"], P, T, L, c, M)
+        return np.asarray(((out[1:] / arm) @ M + out[0]) / 4 / T * P)
+
+    np.testing.assert_allclose(
+        capped([40000, 30000, 45000, 35000]), [40000, 30000, 45000, 35000], rtol=1e-5
+    )
+    excess = 72000 - float(P)
+    np.testing.assert_allclose(
+        capped([70000, 50000, 72000, 52000]),
+        np.array([70000, 50000, 72000, 52000]) - excess,
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        capped([20000, 0, 5000, 30000])[[1, 2]], float(params["pwm_min"]), rtol=1e-5
+    )
+    np.testing.assert_array_equal(capped([0, 0, 0, 0]), 0.0)
+
+
+def test_cap_keeps_the_torque_the_clip_loses():
+    """Rolled and asked for more than full thrust, the clip levels nothing, the cap gives up thrust."""
+    q = R.from_euler("xyz", jnp.array([[[0.5, 0.0, 0.0]]])).as_quat()
+    out = {}
+    for cap in (False, True):
+        sim = drone.build_sim(1, 1, model="cf2x_L250", power_cap=cap)
+        d = sim.data
+        attitude = d.controls.attitude.replace(staged_cmd=jnp.array([[[0.0, 0.0, 0.0, 0.6]]]))
+        d = d.replace(
+            states=d.states.replace(quat=q), controls=d.controls.replace(attitude=attitude)
+        )
+        out[cap] = np.asarray(
+            sim.step_pipeline["attitude_controller"](d).controls.force_torque.staged_cmd[0, 0]
+        )
+    assert out[False][1] == 0.0  # Every motor at its top, no roll torque
+    assert out[True][1] < -1e-3 and out[True][0] < out[False][0]  # Levels out, with less thrust
+
+
+def test_cap_changes_nothing_below_the_limits():
+    """In hover no motor saturates, and the capped controller flies as the stock one."""
+    pos = {}
+    for cap in (False, True):
+        sim = drone.build_sim(1, 1, model="cf2x_L250", power_cap=cap)
+        sim.reset()
+        sim.data = sim.data.replace(states=sim.data.states.replace(pos=START[None, None]))
+        for _ in range(30):
+            s = sim.data.states
+            sim.state_control(
+                drone.state_setpoint(
+                    START[None, None], jnp.zeros((1, 1)), 0 * s.vel, jnp.zeros((1, 1))
+                )
+            )
+            sim.step(sim.freq // drone.CTRL_FREQ)
+        pos[cap] = np.asarray(sim.data.states.pos[0, 0])
+    np.testing.assert_allclose(pos[True], pos[False], atol=1e-5)
+
+
+def test_cap_lowers_the_floor_to_the_firmware_idle_thrust():
+    """With the cap, a motor may be cut to zero thrust, as with the firmware's idle thrust of zero."""
+    stock = drone.build_sim(1, 1, model="cf2x_L250")
+    sim = drone.build_sim(1, 1, model="cf2x_L250", power_cap=True)
+    assert float(stock.data.controls.attitude.params["pwm_min"]) > 0
+    assert float(sim.data.controls.attitude.params["pwm_min"]) == 0.0
+    assert float(sim.data.controls.force_torque.params["thrust_min"]) == 0.0
+    k = np.asarray(sim.data.controls.force_torque.params["rpm2thrust"]).reshape(-1)[-3:]
+    lower = sim.step_pipeline["clip_rotor_vel_cmd"].keywords["lower"]
+    assert lower < stock.step_pipeline["clip_rotor_vel_cmd"].keywords["lower"]
+    assert abs(k[0] + k[1] * lower + k[2] * lower**2) < 1e-6  # Zero thrust

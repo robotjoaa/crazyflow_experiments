@@ -368,9 +368,93 @@ ORCA's guarantee never held for the drones as such: the planes assume the drone 
 velocity at once, and the flown velocity already left them in 6.4 % of ticks without the limit,
 deeper than the limit adds. ORCA rebuilds its planes every tick from the measured velocity, so the
 limit's deviation is corrected the next tick like the controller's lag. With the limit the flown
-velocities violate less and the drones come no closer. If a guarantee on the command is wanted,
-ORCA can choose only among candidates within `accel_limit · dt` of the last command (an
-acceleration-feasible ORCA), not built.
+velocities violate less and the drones come no closer.
+
+**Three options under comparison (built 2026-12-03, verification in progress).**
+
+| Option | Options of `CombatGame` / `CombatEnv` | The command |
+|---|---|---|
+| 1 | map's `least_violation`, no limit | ORCA's pick, which the ringed L250 often cannot fly |
+| 2 | `accel_limit=3.0` (`accel_mode="clip"`, the `lab` preset) | ORCA's pick moved into reach afterwards; can leave the planes |
+| 3 | `accel_limit=3.0, accel_mode="orca"` | ORCA3D chooses among the reachable velocities: the last command ± 0.1 m/s (two shells of 256 directions, the last command and the step toward the preferred velocity, capped at the unit speed), least violation of its planes first, then closest to the preferred velocity. Observations and rules use that velocity. |
+
+`lab_1vs1_obstacles` (one 0.3 × 0.3 × 3 m pillar between the starts) and `lab_2vs2_obstacles` (one
+in each lane, 0.9 m gap) test them with obstacles; arena maps take `obstacles` boxes. A first look,
+heuristic allies vs heuristic enemies, ringed L250 under C, 64 episodes, so only a preview:
+
+| map | ally / enemy crashes per episode, option 1 | option 2 | option 3 |
+|---|---|---|---|
+| lab_2vs2 | 0.406 / 0.266 | 0 / 0.031 | 0 / 0.016 |
+| lab_1vs1_obstacles | 0.453 / 0.234 | 0.016 / 0.047 | 0 / 0.016 |
+| lab_2vs2_obstacles | 0.641 / 0.891 | 0.094 / 0.031 | 0.062 / 0.078 |
+
+Still to do (steps 3–6): the full matrix with the `lab` preset's randomization and delays, crash
+causes and closest approach to obstacles, the scripted stress scenarios, then the choice.
+
+**Lab z-axis tests (2026-12-04, `real_results/2026-12-04/`).** Hover takes 0.75 of full PWM at
+3.55 V, as the model's thrust-to-weight of 1.36 predicts, rising to 0.80–0.83 at 3.2–3.35 V. m1 and m3
+run about 0.15 above m2 and m4 in every flight, so m3 saturates first. It hit full PWM in the
+reversal, both xz-circles and suite cases 2–8 at only 1–2 m/s² on low batteries. At the top limit,
+the real drone lags but keeps its attitude (tilt under about 20°). The one violent event came from the
+bottom limit: in the r = 0.3 m xz-circle, after 0.9 s at the top, the reference turned downward,
+motors dropped to zero for 0.1 s, and the drone pitched to 40° and fell at 0.7 g before it recovered.
+
+**Motor cap (`power_cap`).** The real drone keeps its attitude at the top limit because the
+firmware's `powerDistributionCap` lowers all four motors by the excess of the highest, giving up thrust
+but keeping torque. Crazyflow's Mellinger clips each motor alone, as pybullet does, so a saturated
+drone loses its torque and flips. `CombatEnv(power_cap=True)` (`drone.cap_motors`, on in the `lab`
+preset, off by default so that cf2_cs and the golden fixture stay as they were) limits the motors as
+the firmware does. With it, most of the sim's flips disappear (crashes per episode ally / enemy, SMAX
+allies vs heuristic enemies, 256 episodes, ringed L250, no randomization):
+
+| map | accel limit | clip (stock) | cap (firmware) |
+|---|---|---|---|
+| lab_2vs2 | none | 0.441 / 0.277 | 0.004 / 0.020 |
+| lab_2vs2 | 3 m/s² | 0.016 / 0.004 | 0 / 0 |
+| lab_2vs2_obstacles | none | 0.727 / 0.812 | 0.066 / 0.117 |
+| lab_2vs2_obstacles | 3 m/s² | 0.051 / 0.027 | 0.023 / 0.020 |
+
+The flips that motivated `accel_limit` were mostly an artifact of the clip. The limit stays in the
+preset for a different reason: the lab showed the real drone saturating at much lower accelerations
+than the model predicts (motor imbalance, battery sag), and saturation makes it lag, which in turn
+leads to bottom-limit events.
+
+**The bottom-limit event in the sim.** The sim replays the r = 0.3 m circle's logged setpoints on a ringed
+L250 with the firmware's conditions (29 g controller mass, no acceleration feed-forward, 50 Hz). Thrust
+×0.94 matches that flight's hover PWM (0.785 against 0.789):
+
+| | top limit | bottom limit | peak tilt | max error |
+|---|---|---|---|---|
+| real | 1.21 s from 0.84 s | 0.22 s from 1.91 s, m1 and m4 at 0 | 40° at 2.03 s | 0.34 m |
+| sim, cap, ×0.94 | 1.58 s from 0.84 s | from 1.95 s, m1 and m4 lowest (0.18) | 55° at 1.95 s | 0.42 m |
+| sim, cap, ×1.0 | 0.60 s | none | 45° | 0.31 m |
+| sim, clip, ×0.94 | 1.75 s | 0.83 s, all four | flips (180°) | 1.85 m |
+
+With the cap and the flight's thrust, the sim plays the event out in the same order, on the same motor
+pair, at the same time, somewhat harder (55° against 40°). With the clip it flips where the real drone
+did not. Remaining differences: the sim's lowest motor command is `pwm_min` = 7000 (0.107), the
+firmware's is 0. The sim's rotors follow their command with a time constant of about 0.13 s up
+(`rotor_dyn_coef`) and a similar, quadratic one down, which no lab log can check yet because the logs
+hold commands, not rotor speeds. The sim also has no motor imbalance.
+
+**Decision (2026-12-10): robust rather than tailored.** Several drones fly, so the policy must be robust
+to their spread rather than fitted to one of them. The motor floor follows the firmware: with
+`power_cap` the idle thrust is zero (`drone.firmware_motor_limits`). The replay then commands at
+least 0.09, never zero; tilt (55°) and error (0.42 m) are unchanged, so the floor does not explain the
+gap. The rotor time constant is randomized, not identified: `dr_rotor` 0.3 in the `lab` preset, ±30 %
+on `rotor_dyn_coef`. The motor imbalance of one drone is not modeled; the firmware does not know it
+either. Crashes per episode (ally / enemy), SMAX allies, cap with idle thrust zero, 256 episodes:
+
+| map | accel limit | dr_rotor 0 | dr_rotor 0.3 |
+|---|---|---|---|
+| lab_2vs2 | none | 0.012 / 0.008 | 0.184 / 0.203 |
+| lab_2vs2 | 3 m/s² | 0 / 0 | 0 / 0 |
+| lab_2vs2_obstacles | none | 0.086 / 0.188 | 0.258 / 0.285 |
+| lab_2vs2_obstacles | 3 m/s² | 0.020 / 0.016 | 0.023 / 0.012 |
+
+Slower motors bring the crashes back without the limit but not with it: the acceleration limit is
+what keeps the setpoints flyable over the spread of motors. Next: an upward limit separate from the
+horizontal one, and battery sag as a thrust scale per episode.
 
 Still to do: **measure the real thrust** of a ringed drone (L2: thrust stand,
 `sysid/extract_thrust_from_video.py`). `thrust_scale` in `drones.toml` takes the measured ratio to

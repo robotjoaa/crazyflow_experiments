@@ -221,3 +221,20 @@ def test_the_acceleration_limit_must_be_positive():
     """A limit of zero would never move."""
     with pytest.raises(ValueError, match="Acceleration limit"):
         CombatGame("test_2vs3", accel_limit=0.0)
+
+
+def test_the_orca_acceleration_mode_commands_ORCAs_reachable_choice():
+    """With `accel_mode="orca"` ORCA's velocity is the command, within reach of the last one."""
+    game = CombatGame("test_2vs3", enemy_policy_mode="passive", accel_limit=3.0, accel_mode="orca")
+    state = started(game, POS)
+    after, out = one_tick(game, state, [contract.MOVE_EAST, contract.STOP])
+    cmd = np.asarray(out.setpoint[:, 3:6])
+    np.testing.assert_allclose(cmd, np.asarray(out.orca_vel), atol=1e-6)
+    assert np.linalg.norm(cmd, axis=-1).max() <= game.accel_limit * game.dt + 1e-4
+    np.testing.assert_allclose(np.asarray(after.ref_vel), cmd, atol=1e-7)
+
+
+def test_unknown_acceleration_modes_are_refused():
+    """Only `clip` and `orca` exist."""
+    with pytest.raises(ValueError, match="acceleration mode"):
+        CombatGame("test_2vs3", accel_limit=3.0, accel_mode="smooth")

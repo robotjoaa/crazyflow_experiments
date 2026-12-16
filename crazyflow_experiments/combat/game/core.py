@@ -63,6 +63,7 @@ REWARD_SCALE, REWARD_WIN, REWARD_KILL, NEG_SCALE = 20.0, 200.0, 10.0, 0.5
 STEP_STREAMS = {"enemy_policy": 1, "ticks": 2}  # fold_in streams of the step key
 ENEMY_POLICY_MODES = ("heuristic", "passive", "smax", "weakest")
 SETPOINT_ANCHORS = ("measured", "reference")
+ACCEL_MODES = ("clip", "orca")
 PARK_Z = -1e3  # Height of the parked dead drones, far out of laser, contact and sensing range
 PARK_SPACING = 1.0  # Distance between the parking spots along x, apart for any contact test
 
@@ -240,6 +241,7 @@ class CombatGame:
         setpoint_anchor: str = "measured",
         anchor_bound: float = 0.2,
         accel_limit: float | None = None,
+        accel_mode: str = "clip",
     ):
         """Build the rules of one map.
 
@@ -269,6 +271,11 @@ class CombatGame:
                 tick, which saturates its motors and flips it (docs/Combat_Sim2Real_Plan.md,
                 2.4.2). The game's rules, ORCA, observations and lasers keep ORCA's velocity;
                 only what the drones are told to fly is smoothed. Dead drones hold at once.
+            accel_mode: How `accel_limit` acts. `clip` moves ORCA's velocity into reach after
+                ORCA chose it, so the command can leave ORCA's planes. `orca` lets ORCA3D choose
+                among the reachable velocities only (`build_orca3d`'s `accel_step`), with the least
+                violation of its planes, so the command, the observations and the rules all use
+                that velocity.
 
         See `CombatEnv` for the options in full.
         """
@@ -294,6 +301,10 @@ class CombatGame:
         if accel_limit is not None and accel_limit <= 0:
             raise ValueError(f"Acceleration limit {accel_limit} must be positive")
         self.accel_limit = accel_limit
+        if accel_mode not in ACCEL_MODES:
+            raise ValueError(f"Unknown acceleration mode {accel_mode}, not one of {ACCEL_MODES}")
+        self.accel_mode = accel_mode
+        self.orca_accel = accel_limit is not None and accel_mode == "orca"
         if ticks_per_step < 1:
             raise ValueError(f"A step needs at least one tick, not {ticks_per_step}")
         self.ticks_per_step = ticks_per_step
@@ -323,6 +334,7 @@ class CombatGame:
             tie_to_velocity=orca_tie_to_velocity,
             fallback=self.orca_fallback,
             walls=m.arena_box if m.wall_planes else None,
+            accel_step=accel_limit / GAME_FREQ if self.orca_accel else None,
         )
         self.can_move = geometry.build_can_move(
             m.radius,
@@ -488,6 +500,7 @@ class CombatGame:
             unit_act, target, hp, alive, upos, uhead, pos, speed, attack_range, state.attack_point
         )
         heading = geometry.maca_heading(rpy)[:, :2].at[:, 0].add(pref_yaw * self.dt)
+        reach = {"last_cmd": state.ref_vel} if self.orca_accel else {}
         new_vel, _, collision = self.orca(
             pos,
             vel,
@@ -495,6 +508,7 @@ class CombatGame:
             alive if avoid is None else avoid,
             jnp.zeros(m.n_units, bool),
             collision,
+            **reach,
         )
         moving = jnp.linalg.norm(new_vel, axis=-1) >= 1e-3
         vel_heading = jnp.stack(
@@ -516,7 +530,7 @@ class CombatGame:
 
         # 4. The setpoint of the tick. Live drones fly the ORCA velocity, dead ones hold
         cmd_vel = new_vel
-        if self.accel_limit is not None:  # Toward ORCA's velocity by at most the limit
+        if self.accel_limit is not None and not self.orca_accel:  # Toward ORCA's, within reach
             change = new_vel - state.ref_vel
             norm = jnp.linalg.norm(change, axis=-1, keepdims=True)
             step = self.accel_limit * self.dt

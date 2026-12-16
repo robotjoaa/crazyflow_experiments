@@ -86,6 +86,8 @@ while True:
 - On the ringed cf2x_L250 the setpoints should ask for at most 3 m/s², or the drones flip in hard
   turns: `lab`-preset runs carry `accel_limit: 3.0`, an older run takes it as an override,
   `sim2real.load(run, hardware=True, accel_limit=3.0)` (plan 2.4.2).
+  `accel_mode="orca"` lets ORCA choose among the reachable velocities instead of clipping its
+  pick; it is under evaluation against the default `clip`.
 - `step` is one game tick. The actor decides every `spec.ticks_per_step` ticks (6, i.e. 5 Hz, for
   the hardware checkpoints), and the game turns the decision into new setpoints every tick from the
   current measurement. `result.decision` holds the observations, masks and actions on decision

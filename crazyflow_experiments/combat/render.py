@@ -71,6 +71,7 @@ from crazyflow_experiments.combat.env import (  # noqa: E402
     CombatEnv,
     CombatState,
 )
+from crazyflow_experiments.combat.game.core import ACCEL_MODES  # noqa: E402
 from crazyflow_experiments.combat.maps import SIGHT_RANGE  # noqa: E402
 from crazyflow_experiments.combat.orca import FALLBACKS  # noqa: E402
 from crazyflow_experiments.combat.policy import TrainedPolicy, run_env  # noqa: E402
@@ -627,6 +628,7 @@ def main(
     ticks_per_step: int | None = None,
     views: list[str] | None = None,
     accel_limit: float | None = None,
+    accel_mode: str | None = None,
 ):
     """Roll out episodes with a scripted or trained ally policy and write videos of every episode.
 
@@ -641,6 +643,7 @@ def main(
         spawn_mode=spawn_mode,
         ticks_per_step=ticks_per_step,
         accel_limit=accel_limit,
+        accel_mode=accel_mode,
     )
     if checkpoint is None:
         env = CombatEnv(map_name or "test_2vs3", **{k: v for k, v in overrides.items() if v})
@@ -663,7 +666,7 @@ def main(
     name = f"render_{map_name}_{policy}" + ("" if enemies == "heuristic" else f"_vs_{enemies}")
     name += "" if orca_fallback is None else f"_{orca_fallback}"
     name += "" if env.spawn is None else f"_{env.spawn_mode}"
-    name += "" if env.accel_limit is None else f"_accel{env.accel_limit:g}"
+    name += "" if env.accel_limit is None else f"_accel{env.accel_limit:g}_{env.accel_mode}"
     for episode in range(episodes):
         hidden = None if trained is None else trained.reset()
         memory = None
@@ -711,6 +714,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--accel-limit", type=float, default=None, help="Largest setpoint acceleration, m/s^2"
     )
+    parser.add_argument("--accel-mode", choices=ACCEL_MODES, default=None)
     parser.add_argument("--orca-fallback", choices=FALLBACKS, default=None)
     parser.add_argument("--views", nargs="+", choices=VIEWS, default=None, help="Videos to write")
     parser.add_argument("--seed", type=int, default=0)

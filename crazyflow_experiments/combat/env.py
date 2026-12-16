@@ -211,9 +211,11 @@ class CombatEnv(MultiAgentEnv):
         tick_jitter: float = 0.0,
         controller_mass: float | str | None = None,
         drone_config: str | None = None,
+        power_cap: bool = False,
         setpoint_anchor: str = "measured",
         anchor_bound: float = 0.2,
         accel_limit: float | None = None,
+        accel_mode: str = "clip",
     ):
         """Build the environment for one map.
 
@@ -280,9 +282,14 @@ class CombatEnv(MultiAgentEnv):
             drone_config: A file of the layout of `config/drones.toml` with the parameters of the
                 drones and the LED ring, e.g. the measured mass of the lab's drones. None reads
                 `config/drones.toml`.
+            power_cap: Limit the motors as the Crazyflie firmware does, all four lowered by the
+                excess of the highest so the torque survives, rather than clipping each motor as
+                Crazyflow and pybullet do, and down to the firmware's idle thrust of zero, see
+                `drone.py`.
             setpoint_anchor: `measured` or `reference`, see `CombatGame`.
             anchor_bound: Distance at which the reference re-anchors, see `CombatGame`.
             accel_limit: Largest acceleration in m/s^2 the setpoints ask for, see `CombatGame`.
+            accel_mode: `clip` or `orca`, how the limit acts, see `CombatGame`.
         """
         self.game = CombatGame(
             map_name,
@@ -297,6 +304,7 @@ class CombatEnv(MultiAgentEnv):
             setpoint_anchor=setpoint_anchor,
             anchor_bound=anchor_bound,
             accel_limit=accel_limit,
+            accel_mode=accel_mode,
         )
         if init_vel_noise < 0:
             raise ValueError(f"Initial velocity noise {init_vel_noise} must not be negative")
@@ -332,7 +340,9 @@ class CombatEnv(MultiAgentEnv):
             device=jax.default_backend(),
             model=drone_model,
             config=self.drone_config,
+            power_cap=power_cap,
         )
+        self.power_cap = power_cap
         self.sim_step = self.sim.build_step_fn()  # The pure step of the sim's pipeline
         self.n_substeps = freq // drone.CTRL_FREQ
         # Physics parameters per drone, with another model, the payload or randomization

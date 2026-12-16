@@ -13,11 +13,12 @@ ENV_KWARGS:
   controller_mass: nominal # Set ctrlMel.mass of every drone to the same flying mass
   setpoint_anchor: reference # Option C against drift (section 2.4.1)
   accel_limit: 3.0 # m/s^2 the setpoints ask for at most, against flips (section 2.4.2)
+  power_cap: true # Motors limited as the firmware does: torque kept, idle thrust zero (2.4.2)
   drone_config: null # measure: a copy of config/drones.toml with the weighed mass and thrust_scale
   dr_mass: 0.05
   dr_inertia: 0.05
   dr_thrust: 0.05 # Battery and propeller spread
-  dr_rotor: 0.1
+  dr_rotor: 0.3 # The motors' time constant, unmeasured: randomized rather than identified
   obs_noise: [0.001, 0.02, 0.005] # measure: mocap position (m), EKF velocity (m/s), attitude (rad)
   telemetry_delay: 0.01 # measure: EKF telemetry older than the mocap pose, s
   cmd_delay: 0.02 # measure: the setpoint latency of the radio, s; the one that matters (3.6.1)

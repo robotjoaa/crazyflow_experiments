@@ -13,9 +13,10 @@ ones the EPyMARL runs trained on. `load_map` reproduces what `get_standard_map` 
       walls, which exist only as such spheres. The others are boxes in pybullet as well.
 
 A map names either an obstacle preset (`obstacle_preset`), a race track of lsy_drone_racing
-(`track`, with `track_scale`), or an empty arena (`arena`, its extents along x, y, z, centred on the
-origin horizontally, from the floor up, walls as planes as on the tracks), and may name the `orca_fallback` of ORCA3D, `rvo` as the original
-by default. `maps/tracks/` holds unmodified copies of the track configs and of
+(`track`, with `track_scale`), or an arena (`arena`, its extents along x, y, z, centred on the
+origin horizontally, from the floor up, walls as planes as on the tracks, with the boxes of
+`obstacles` inside, see `arena_obstacles`), and may name the `orca_fallback` of ORCA3D, `rvo` as the
+original by default. `maps/tracks/` holds unmodified copies of the track configs and of
 the gate and obstacle models of lsy_drone_racing (commit 295e8dc, MIT licence). `load_track` builds
 the same structure as a preset from them, see its docstring.
 
@@ -209,6 +210,48 @@ def arena_walls(width: float, length: float, height: float) -> list[dict]:
     ]
 
 
+def arena_obstacles(
+    obstacles: list[dict], map_size: tuple[float, float, float]
+) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """ORCA spheres and boxes of the obstacles of an arena map, as the track obstacles are.
+
+    Every obstacle is a box, `{"pos": [x, y, z], "size": [sx, sy, sz]}` with an optional `ori`
+    (xyzw) and `rgba`, that blocks lasers and kills on contact. ORCA3D sees it through
+    `cover_spheres`, so a pillar on the floor of the lab is a box from the floor up.
+
+    Args:
+        obstacles: The `obstacles` of the map.
+        map_size: Extents of the arena along x, y and z; every box must lie inside.
+
+    Returns:
+        The sphere centres (m, 3) and radii (m,), and the boxes.
+    """
+    boxes = []
+    high = np.array([map_size[0] / 2, map_size[1] / 2, map_size[2]])
+    low = high * [-1, -1, 0]
+    for obstacle in obstacles:
+        unknown = set(obstacle) - {"pos", "size", "ori", "rgba"}
+        if unknown:
+            raise ValueError(f"Unknown keys {sorted(unknown)} of an arena obstacle")
+        box = {
+            "pos": [float(v) for v in obstacle["pos"]],
+            "ori": [float(v) for v in obstacle.get("ori", [0.0, 0.0, 0.0, 1.0])],
+            "size": [float(v) for v in obstacle["size"]],
+            "rgba": tuple(obstacle.get("rgba", STAND_RGBA)),
+        }
+        corners = np.array(
+            [[sx, sy, sz] for sx in (-0.5, 0.5) for sy in (-0.5, 0.5) for sz in (-0.5, 0.5)]
+        ) * np.asarray(box["size"])
+        corners = corners @ R.from_quat(box["ori"]).as_matrix().T + np.asarray(box["pos"])
+        if np.any(corners < low - 1e-9) or np.any(corners > high + 1e-9):
+            raise ValueError(f"Arena obstacle {obstacle} reaches outside the arena {map_size}")
+        boxes.append(box)
+    spheres = [cover_spheres(box) for box in boxes]
+    centers = np.concatenate([c for c, _ in spheres]) if spheres else np.zeros((0, 3))
+    radius = np.concatenate([r for _, r in spheres]) if spheres else np.zeros(0)
+    return centers, radius, boxes
+
+
 def load_track(
     name: str, scale: float = 1.0
 ) -> tuple[tuple[float, float, float], np.ndarray, np.ndarray, list[dict]]:
@@ -306,12 +349,9 @@ def load_map(name: str) -> CombatMap:
         wall_planes = True
     elif "arena" in data:
         length, width, height = (float(x) for x in data["arena"])
-        map_size, obstacle_pos, obstacle_radius = (
-            (length, width, height),
-            np.zeros((0, 3)),
-            np.zeros(0),
-        )
-        render_obs = arena_walls(width, length, height)
+        map_size = (length, width, height)
+        obstacle_pos, obstacle_radius, boxes = arena_obstacles(data.get("obstacles", []), map_size)
+        render_obs = arena_walls(width, length, height) + boxes
         wall_planes = True
     else:
         map_size, obstacle_pos, obstacle_radius, render_obs = load_obstacles(

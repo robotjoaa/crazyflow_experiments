@@ -130,6 +130,7 @@ def manifest(path: Path | str | None, game: CombatGame, policy: str | None = Non
             "setpoint_anchor": game.setpoint_anchor,
             "anchor_bound": game.anchor_bound,
             "accel_limit": game.accel_limit,
+            "accel_mode": game.accel_mode,
             "episode_limit": game.episode_limit,
         },
         "map": game.map.name,

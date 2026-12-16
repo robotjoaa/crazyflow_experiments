@@ -45,6 +45,8 @@ Options beyond the original, off by default (the track maps turn on least violat
       agent radius and both pads as for an obstacle sphere of radius zero. The shorter time horizon
       of the walls keeps them from slowing agents in the open, which a whole half-space at the time
       horizon of the agents would.
+    - `accel_step` picks among the velocities a drone can reach in one step instead of the two
+      speed shells, see `build_orca3d`.
 """
 
 from __future__ import annotations
@@ -70,7 +72,8 @@ NEAR_GOAL_THRESHOLD = 0.01  # MACAEnv.is_done marks an agent at its goal within 
 WALL_TIME_HORIZON = 2.0  # Time horizon of the wall planes, see the module docstring
 FALLBACKS = ("rvo", "least_violation")
 
-ORCAStep = Callable[["Array", "Array", "Array", "Array", "Array", "Array"], tuple["Array", ...]]
+ORCAStep = Callable[..., tuple["Array", ...]]
+REACH_SHELLS = (1.0, 0.5)  # Radii of the reachable candidate shells, as shares of `accel_step`
 
 
 def candidate_directions(n: int) -> NDArray[np.float64]:
@@ -177,6 +180,7 @@ def build_orca3d(
     fallback: str = "rvo",
     walls: tuple[NDArray[np.floating], NDArray[np.floating]] | None = None,
     wall_time_horizon: float = WALL_TIME_HORIZON,
+    accel_step: float | None = None,
 ) -> ORCAStep:
     """Build one `MACAEnv.step` of ORCA3D for a fixed set of agent slots and static obstacles.
 
@@ -201,9 +205,19 @@ def build_orca3d(
             docstring.
         walls: Corners `(low, high)` of an arena box whose faces are half-space obstacles.
         wall_time_horizon: Time horizon of the wall planes.
+        accel_step: Largest change of the velocity in one step, `accel_limit * dt`, None for the
+            original. With it, the step takes the agents' last commanded velocities `last_cmd`, and
+            the candidates are the velocities within `accel_step` of them: the last command, two
+            shells of `n_directions` directions around it at `REACH_SHELLS` of the step, and the
+            step toward the preferred velocity, all capped at the preferred speed. The candidate
+            with the least violation of the ORCA and wall planes wins, zero if any satisfies all,
+            then the one closest to the preferred velocity, ties toward the current velocity. The
+            heading limit and the fallbacks do not apply, the reach replaces them, and agents that
+            MACAEnv skips slow toward zero by at most the step.
 
     Returns:
-        A function `(pos, vel, goal, active, at_goal, collision) -> (vel, at_goal, collision)`.
+        A function `(pos, vel, goal, active, at_goal, collision, last_cmd=None) -> (vel, at_goal,
+        collision)`.
         Inputs are per slot: positions, velocities and goals of shape (n_agents, 3), and the flags
         `active` (the unit is alive and part of the MACA env), `at_goal` and `collision` (the
         `is_at_goal` and `is_collision` of the agent) of shape (n_agents,). It returns the new
@@ -219,6 +233,13 @@ def build_orca3d(
     if fallback not in FALLBACKS:
         raise ValueError(f"Unknown ORCA fallback {fallback}")
     samples = candidate_velocities(pref_speed, n_directions, min_speed)
+    if accel_step is not None and accel_step <= 0:
+        raise ValueError(f"Acceleration step {accel_step} must be positive")
+    if accel_step is not None:
+        directions = candidate_directions(n_directions)
+        ball = np.concatenate(
+            [np.zeros((1, 3))] + [r * accel_step * directions for r in REACH_SHELLS]
+        )
     wall_normal, wall_offset = wall_planes(*walls) if walls is not None else (None, None)
     wall_reach = radius + 2 * RADIUS_PAD  # The pads of an agent and of a sphere of radius zero
     range_sq = neighbor_dist**2
@@ -333,9 +354,54 @@ def build_orca3d(
         tied = cost == jnp.min(cost, axis=1, keepdims=True)
         return jnp.argmin(jnp.where(tied, norm(cand - vel[:, None]), jnp.inf), axis=1)
 
+    def toward(start: Array, target: Array) -> Array:
+        """`start` moved toward `target` by at most `accel_step`."""
+        change = target - start
+        length = norm(change)[..., None]
+        return start + change * jnp.minimum(1.0, accel_step / jnp.maximum(length, 1e-9))
+
+    def reachable(
+        pos: Array,
+        vel: Array,
+        v_pref: Array,
+        last_cmd: Array,
+        normal: Array,
+        point: Array,
+        selected: Array,
+    ) -> Array:
+        """The reachable candidate of least violation, then closest to the preferred velocity."""
+        cand = jnp.concatenate(
+            [
+                last_cmd[:, None] + jnp.asarray(ball, dtype=pos.dtype)[None],
+                toward(last_cmd, v_pref)[:, None],
+            ],
+            axis=1,
+        )
+        speed = norm(cand)[..., None]  # Radial projection onto the speed ball keeps the reach
+        cap = jnp.asarray(pref_speed, dtype=pos.dtype)[:, None, None]
+        cand = cand * jnp.minimum(1.0, cap / jnp.maximum(speed, 1e-9))
+        slack = dot(cand[:, :, None] - point[:, None], normal[:, None])
+        depth = jnp.max(jnp.where(selected[:, None], jnp.maximum(-slack, 0.0), 0.0), axis=-1)
+        if walls is not None:
+            wall_slack, _, _ = wall_constraints(pos, cand)
+            depth = jnp.maximum(depth, jnp.max(jnp.maximum(-wall_slack, 0.0), axis=-1))
+        above = pos[:, None, 2] + dt * cand[..., 2] >= 0.0
+        depth = jnp.where(above | ~jnp.any(above, axis=1, keepdims=True), round5(depth), jnp.inf)
+        least = depth <= jnp.min(depth, axis=1, keepdims=True)
+        cost = jnp.where(least, round5(norm(cand - v_pref[:, None])), jnp.inf)
+        return jnp.take_along_axis(cand, pick(cost, cand, vel)[:, None, None], axis=1)[:, 0]
+
     def step(
-        pos: Array, vel: Array, goal: Array, active: Array, at_goal: Array, collision: Array
+        pos: Array,
+        vel: Array,
+        goal: Array,
+        active: Array,
+        at_goal: Array,
+        collision: Array,
+        last_cmd: Array | None = None,
     ) -> tuple[Array, Array, Array]:
+        if (last_cmd is None) != (accel_step is None):
+            raise ValueError("last_cmd is required with accel_step and only then")
         idx, selected, colliding = neighbors(pos, active)
         all_pos = jnp.concatenate([pos, jnp.asarray(obstacle_pos, dtype=pos.dtype)])
         all_vel = jnp.concatenate([vel, jnp.zeros((n_obstacles, 3), dtype=vel.dtype)])
@@ -381,7 +447,12 @@ def build_orca3d(
         standing = round5(norm(vel) + 1e-5) <= 1e-5
         new_vel = jnp.where(standing[:, None], FIRST_STEP_GAIN * v_pref, new_vel)
         moves = active & ~(at_goal | collision)  # MACAEnv skips agents at goal or in collision
-        new_vel = jnp.where(moves[:, None], new_vel, 0.0)
+        if accel_step is None:
+            new_vel = jnp.where(moves[:, None], new_vel, 0.0)
+        else:  # Within reach of the last command, and the skipped agents slow down
+            new_vel = reachable(pos, vel, v_pref, last_cmd, normal, point, selected)
+            new_vel = jnp.where(moves[:, None], new_vel, toward(last_cmd, jnp.zeros_like(new_vel)))
+            new_vel = jnp.where(active[:, None], trunc5(new_vel), 0.0)
         collision = jnp.where(moves, colliding, collision)
         near_goal = round5(norm(pos + new_vel * dt - goal)) <= NEAR_GOAL_THRESHOLD
         at_goal = at_goal | (active & near_goal)
