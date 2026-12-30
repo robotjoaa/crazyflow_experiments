@@ -38,6 +38,7 @@ import numpy as np
 from crazyflow_experiments.combat.game.core import CombatGame
 from crazyflow_experiments.combat.sim2real.agent import CombatAgent, InvalidSnapshot
 from crazyflow_experiments.combat.sim2real.backends.mock import MockBackend
+from crazyflow_experiments.combat.sim2real.backends.replay import ReplayBackend
 from crazyflow_experiments.combat.sim2real.contract import API_VERSION, game_for, manifest
 from crazyflow_experiments.combat.sim2real.lifecycle import LifecycleConfig, Mission, Phase
 from crazyflow_experiments.combat.sim2real.policies import (
@@ -46,6 +47,7 @@ from crazyflow_experiments.combat.sim2real.policies import (
     ScriptedPolicy,
     TorchActorPolicy,
 )
+from crazyflow_experiments.combat.sim2real.recording import Recording, RunRecorder, load_recording
 from crazyflow_experiments.combat.sim2real.types import (
     AgentSpec,
     DecisionRecord,
@@ -72,6 +74,10 @@ __all__ = [
     "MockBackend",
     "Phase",
     "Policy",
+    "Recording",
+    "ReplayBackend",
+    "RerunViewer",
+    "RunRecorder",
     "ScriptedPolicy",
     "Snapshot",
     "StartPoses",
@@ -80,7 +86,9 @@ __all__ = [
     "UnitSpec",
     "load",
     "load_actor",
+    "load_recording",
     "make",
+    "replay_recording",
 ]
 POLICIES = ("smax", "stop")  # The policies `make` builds by name
 
@@ -161,9 +169,13 @@ def load_actor(run: Path | str) -> TorchActorPolicy:
 
 
 def __getattr__(name: str) -> object:
-    """`CrazyflowBackend` on first use, so that importing the package never imports Crazyflow."""
+    """Lazy-load optional backends and the Rerun viewer on first use."""
     if name == "CrazyflowBackend":
         from crazyflow_experiments.combat.sim2real.backends.crazyflow import CrazyflowBackend
 
         return CrazyflowBackend
+    if name in ("RerunViewer", "replay_recording"):
+        from crazyflow_experiments.combat.sim2real import viewer
+
+        return getattr(viewer, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

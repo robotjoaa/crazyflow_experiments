@@ -22,6 +22,7 @@ crazyflow_experiments = { path = "../..", editable = true }
 # Trained actors are stored as PyTorch .th files, for CrazySim and other non JAX consumers. The CPU
 # build keeps the CUDA libraries of JAX the only ones in the environment.
 torch = { version = ">=2.4", index = "https://download.pytorch.org/whl/cpu" }
+rerun-sdk = ">=0.22"
 
 # Training: Crazyflow, the learners and their tools
 [feature.train.pypi-dependencies]

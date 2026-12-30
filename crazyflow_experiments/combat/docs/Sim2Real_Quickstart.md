@@ -228,12 +228,43 @@ agent.reset(snapshot, start)
 for simulated drones, with the env's physics and the lab perturbations of the plan (section 2.4).
 Without perturbations this loop reproduces `CombatEnv` bit for bit.
 
+## Real-time visualization and recording (Rerun)
+
+`RerunViewer` replaces RViz with a non-blocking 3D arena view, HP/separation/diagnostics plots, and
+an event log on a dedicated background thread (bounded queue, drops oldest frames instead of
+stalling a 30 Hz control loop):
+
+```python
+with sim2real.RerunViewer(
+    mission,                                   # or bare CombatAgent
+    mode="live",                               # "live", "connect" (addr=...), "serve", or "off"
+    record="results/combat/run.rrd",           # optional Rerun recording
+    raw_record="results/combat/run.npz",       # optional raw log for deterministic ReplayBackend
+    virtual_obstacles=False,                   # True draws obstacles as translucent wireframes
+) as viewer:
+    while True:
+        out = mission.step(snapshot)
+        viewer.log(snapshot, out, diagnostics={"tick_duration_ms": dt_ms})
+        if out.done:
+            break
+        snapshot = measure()
+```
+
+Replay a recorded `.npz` log offline in Rerun (or through `sim2real.ReplayBackend.from_file(path)`):
+
+```bash
+pixi run --manifest-path crazyflow_experiments/combat/pixi.toml -e combat-deploy \
+    python -m crazyflow_experiments.combat.sim2real.viewer results/combat/run.npz --viewer live
+```
+
 ## Examples
 
 - `combat/examples/own_loop.py`: plain arrays in, setpoints out, on ideal drones; runs in
   `combat-deploy`.
 - `combat/examples/replay_in_crazyflow.py`: a checkpoint through the agent on Crazyflow's drones,
   with `--cmd-delay`, `--telemetry-delay` and `--tick-jitter`; runs in `combat`.
+- `combat/examples/mission_in_crazyflow.py`: full lab mission in Crazyflow with `--viewer`,
+  `--record`, `--raw-record` and `--virtual-obstacles`; runs in `combat`.
 
 ## Versions
 

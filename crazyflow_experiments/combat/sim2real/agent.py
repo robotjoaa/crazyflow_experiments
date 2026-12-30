@@ -270,9 +270,18 @@ class CombatAgent:
                 return self._hold(snapshot, state)
             target, collision = self._retarget(state)
             tick_key = self.later_keys[phase - 1]
+        alive_before = np.asarray(state.alive)
+        cd_before = np.asarray(state.cooldown)
         avoid = None if avoid is None else jnp.asarray(avoid, bool)
         state, out = self._tick(
             tick_key, state, self.decision.unit_act, target, collision, pos, vel, quat, avoid
+        )
+        cd_after = np.asarray(state.cooldown)
+        target_np = np.asarray(target)
+        fired = (
+            (cd_after > np.maximum(cd_before - self.game.dt, 0.0) + 1e-6)
+            & alive_before
+            & (target_np >= 0)
         )
         self.hit_reward = self.hit_reward + out.hit_reward
         self.ally_crashed = self.ally_crashed + out.ally_crashed
@@ -286,7 +295,15 @@ class CombatAgent:
             decision=record,
             orca_vel=np.asarray(out.orca_vel),
             shots=np.asarray(out.attacking),
-            info={"pref_vel": np.asarray(out.pref_vel), "crashed": np.asarray(out.crashed)},
+            info={
+                "pref_vel": np.asarray(out.pref_vel),
+                "crashed": np.asarray(out.crashed),
+                "hp": np.asarray(state.hp),
+                "cooldown": cd_after,
+                "target": np.asarray(state.target),
+                "fired": fired,
+                "fired_target": np.where(fired, target_np, -1),
+            },
         )
 
     def _hold(self, snapshot: Snapshot, state: object) -> TickResult:
@@ -296,6 +313,11 @@ class CombatAgent:
             setpoint=self._hold_setpoint(snapshot),
             alive=np.asarray(state.alive),
             frozen=True,
+            info={
+                "hp": np.asarray(state.hp),
+                "cooldown": np.asarray(state.cooldown),
+                "target": np.asarray(state.target),
+            },
         )
 
     def _done_result(self, snapshot: Snapshot, state: object, reward: float) -> TickResult:
@@ -311,6 +333,11 @@ class CombatAgent:
             done=True,
             outcome=outcome,
             reward=reward,
+            info={
+                "hp": np.asarray(state.hp),
+                "cooldown": np.asarray(state.cooldown),
+                "target": np.asarray(state.target),
+            },
         )
 
     @staticmethod
