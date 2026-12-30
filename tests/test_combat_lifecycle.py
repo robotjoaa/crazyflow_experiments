@@ -271,3 +271,33 @@ def test_a_mission_on_crazyflow_lab_drones():
     assert all(p in ON_GROUND for p in out.phases)
     assert min(gaps) > 2 * float(env.map.radius.max())
     assert (backend._snapshot().pos[:, 2] < 0.05).all()
+
+
+def test_retiring_to_a_corner_zone_decelerates_without_bouncing():
+    """A drone retiring into a corner exit zone approaches monotonically without vertical bounce."""
+    mission, mock = mission_on_mock()
+    mission.start(mock.snapshot())
+    d = mission.drones
+    corner = int(np.argmax(mission.zones.sum(axis=1)))  # (+2.1, +1.6)
+    mock.pos[:] = np.array(
+        [[1.2, 0.9, 1.5], [-2.0, -1.5, 0.0], [-1.0, -1.5, 0.0], [0.0, -1.5, 0.0]]
+    )
+    d.phase[:] = [Phase.RETIRING, Phase.LANDED, Phase.LANDED, Phase.LANDED]
+    d.zone[0] = corner
+    d.target[0] = np.array([*mission.zones[corner], 1.5])
+    d.ref[0] = mock.pos[0].copy()
+    d.last_pos[:] = mock.pos.copy()
+    d.since[0] = mission.tick
+
+    dists, z_vals = [], []
+    for _ in range(300):
+        out = mission.step(mock.snapshot())
+        dists.append(float(np.linalg.norm(mock.pos[0, :2] - mission.zones[corner])))
+        z_vals.append(float(mock.pos[0, 2]))
+        if out.phases[0] == Phase.LANDING:
+            break
+        mock.fly(out.setpoint)
+    assert out.phases[0] == Phase.LANDING
+    assert len(dists) < 150, f"corner approach took {len(dists) / 30:.1f}s"
+    assert max(np.diff(dists)) < 0.02, "drone bounced away from corner exit zone"
+    assert max(z_vals) - min(z_vals) < 0.15, "drone oscillated vertically in corner"

@@ -26,15 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import jax.numpy as jnp
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from scipy.spatial.transform import Rotation
 
-from crazyflow_experiments.combat import geometry
 from crazyflow_experiments.combat.game.contract import GAME_FREQ
-from crazyflow_experiments.combat.game.core import park_spots
 from crazyflow_experiments.combat.sim2real.lifecycle import AIRBORNE, Mission, MissionStep, Phase
 from crazyflow_experiments.combat.sim2real.recording import (
     Recording,
@@ -54,6 +50,8 @@ if TYPE_CHECKING:
 
 VIEWER_MODES = ("live", "connect", "serve", "off")
 LASER_TTL = 0.6  # Seconds a fired laser remains visible in the 3D scene
+LASER_OFFSET = np.array([0.1, 0.0, 0.0], dtype=np.float64)
+DRONE_HALF_EXTENTS = np.array([0.061, 0.061, 0.0135], dtype=np.float64)
 
 # RGBA (0-255) palette matching combat/render.py for consistent team recognition
 ALLY_PALETTE = ((64, 105, 224, 255), (0, 191, 255, 255), (115, 76, 230, 255))
@@ -91,8 +89,59 @@ class _SceneSpec:
     exit_zones: np.ndarray | None
     game_freq: int
     n_allies: int
-    laser_obstacles: tuple[np.ndarray, ...]
-    park_pos: np.ndarray
+    obs_centers: np.ndarray
+    obs_rot_t: np.ndarray  # World-to-box rotation matrices, shape (m, 3, 3)
+    obs_half_sizes: np.ndarray
+
+
+def _quat_to_rot(quat: np.ndarray) -> np.ndarray:
+    """3x3 rotation matrix from a scalar-last xyzw quaternion in pure NumPy."""
+    x, y, z, w = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    s = 2.0 / max(x * x + y * y + z * z + w * w, 1e-12)
+    xs, ys, zs = x * s, y * s, z * s
+    wx, wy, wz = w * xs, w * ys, w * zs
+    xx, xy, xz = x * xs, x * ys, x * zs
+    yy, yz, zz = y * ys, y * zs, z * zs
+    return np.array(
+        [
+            [1.0 - (yy + zz), xy - wz, xz + wy],
+            [xy + wz, 1.0 - (xx + zz), yz - wx],
+            [xz - wy, yz + wx, 1.0 - (xx + yy)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _quat_yaw(quat: np.ndarray) -> float:
+    """Yaw angle (rad) from a scalar-last xyzw quaternion in pure NumPy."""
+    x, y, z, w = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    return float(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
+
+
+def _ray_obb_fraction(
+    start: np.ndarray, delta: np.ndarray, center: np.ndarray, rot_t: np.ndarray, half: np.ndarray
+) -> float:
+    """Smallest hit fraction in (0, 1] of segment `start + t*delta` against an OBB, else 1.0."""
+    o = rot_t @ (start - center)
+    d = rot_t @ delta
+    if np.all(np.abs(o) <= half):  # Ray starts inside the shape: ignore as pybullet does
+        return 1.0
+    t_min, t_max = 0.0, 1.0
+    for axis in range(3):
+        if abs(d[axis]) < 1e-12:
+            if abs(o[axis]) > half[axis]:
+                return 1.0
+        else:
+            inv = 1.0 / d[axis]
+            t0 = (-half[axis] - o[axis]) * inv
+            t1 = (half[axis] - o[axis]) * inv
+            if t0 > t1:
+                t0, t1 = t1, t0
+            t_min = max(t_min, t0)
+            t_max = min(t_max, t1)
+            if t_min > t_max:
+                return 1.0
+    return t_min if 0.0 < t_min <= 1.0 else 1.0
 
 
 def _scene_from_spec(spec: dict) -> _SceneSpec:
@@ -111,7 +160,14 @@ def _scene_from_spec(spec: dict) -> _SceneSpec:
     exit_zones = (
         np.asarray(spec["exit_zones"], np.float64).reshape(-1, 2) if "exit_zones" in spec else None
     )
-    laser_obs = geometry.laser_obstacles(list(obstacles))
+    if obstacles:
+        obs_centers = np.array([b["pos"] for b in obstacles], dtype=np.float64)
+        obs_rot_t = np.stack([_quat_to_rot(np.asarray(b["ori"])).T for b in obstacles])
+        obs_half_sizes = 0.5 * np.array([b["size"] for b in obstacles], dtype=np.float64)
+    else:
+        obs_centers = np.zeros((0, 3), dtype=np.float64)
+        obs_rot_t = np.zeros((0, 3, 3), dtype=np.float64)
+        obs_half_sizes = np.zeros((0, 3), dtype=np.float64)
     return _SceneSpec(
         map_name=str(spec["map"]),
         arena_low=arena_low,
@@ -124,8 +180,9 @@ def _scene_from_spec(spec: dict) -> _SceneSpec:
         exit_zones=exit_zones,
         game_freq=int(spec.get("game_freq", GAME_FREQ)),
         n_allies=n_allies,
-        laser_obstacles=laser_obs,
-        park_pos=park_spots(len(units)),
+        obs_centers=obs_centers,
+        obs_rot_t=obs_rot_t,
+        obs_half_sizes=obs_half_sizes,
     )
 
 
@@ -261,6 +318,7 @@ class RerunViewer:
         trail_ticks: int = 90,
         laser_ttl: float = LASER_TTL,
         max_queue: int = 64,
+        block_when_full: bool = False,
     ):
         """Start the Rerun viewer and background logging thread.
 
@@ -279,6 +337,9 @@ class RerunViewer:
             trail_ticks: Maximum number of recent ticks kept in each drone's 3D trail.
             laser_ttl: Seconds a fired laser beam stays visible in the 3D scene.
             max_queue: Bounded queue length between `log()` and the background worker thread.
+            block_when_full: Keep False (default) on real drones so `log()` never blocks the 30 Hz
+                control loop (oldest frames drop when full). Set True for unpaced offline
+                simulations or replays so zero frames are dropped.
         """
         if mode not in VIEWER_MODES:
             raise ValueError(f"Unknown viewer mode {mode!r}, expected one of {VIEWER_MODES}")
@@ -292,6 +353,7 @@ class RerunViewer:
         self.virtual_obstacles = virtual_obstacles
         self.trail_ticks = max(int(trail_ticks), 1)
         self.laser_ttl_ticks = max(int(round(laser_ttl * GAME_FREQ)), 1)
+        self.block_when_full = block_when_full
         self._tick = 0
         self._dropped = 0
         self._closed = False
@@ -383,16 +445,19 @@ class RerunViewer:
         self.log_frame(frame)
 
     def log_frame(self, frame: TickFrame) -> None:
-        """Enqueue a pre-extracted `TickFrame` without blocking."""
+        """Enqueue a pre-extracted `TickFrame`, dropping oldest unless `block_when_full` is True."""
         if self._closed:
             raise RuntimeError("RerunViewer is closed")
         if not self._active_stream:
             return
         with self._cond:
-            if len(self._queue) == self._queue.maxlen:
+            if self.block_when_full:
+                while len(self._queue) == self._queue.maxlen and not self._stop:
+                    self._cond.wait()
+            elif len(self._queue) == self._queue.maxlen:
                 self._dropped += 1
             self._queue.append(frame)
-            self._cond.notify()
+            self._cond.notify_all()
 
     def close(self, timeout: float = 5.0) -> None:
         """Drain queued frames, flush the Rerun stream and save any configured raw log."""
@@ -602,6 +667,7 @@ class RerunViewer:
                     return
                 frame = self._queue.popleft()
                 dropped = self._dropped
+                self._cond.notify_all()
             self._emit(frame, dropped)
 
     def _emit(self, frame: TickFrame, dropped: int) -> None:
@@ -666,7 +732,7 @@ class RerunViewer:
                         [_circle_strip(pos, float(u["radius"]))], radii=0.005, colors=[status_color]
                     ),
                 )
-                yaw = float(Rotation.from_quat(quat).as_euler("xyz")[2])
+                yaw = _quat_yaw(quat)
                 heading = np.array([np.cos(yaw), np.sin(yaw), 0.0], dtype=np.float32) * 0.26
                 s.log(
                     f"/world/drones/{uid}/heading",
@@ -839,7 +905,7 @@ class RerunViewer:
         self._prev_alive = frame.alive.copy()
 
     def _update_lasers(self, frame: TickFrame) -> None:
-        """Age active lasers and compute exact ray segments for shots fired in `frame`."""
+        """Age active lasers and compute exact ray segments in pure NumPy (no JAX on viewer)."""
         sc = self._scene
         kept: list[tuple[np.ndarray, np.ndarray, tuple[int, int, int, int], int]] = []
         for start, stop, color, ttl in self._active_lasers:
@@ -850,29 +916,42 @@ class RerunViewer:
         shooters = np.flatnonzero(frame.fired & (frame.fired_target >= 0))
         if not len(shooters):
             return
-        alive_mask = self._prev_alive
-        pos = jnp.asarray(frame.pos, jnp.float32)
-        quat = jnp.asarray(frame.quat, jnp.float32)
-        bodies = jnp.where(
-            jnp.asarray(alive_mask)[:, None], pos, jnp.asarray(sc.park_pos, jnp.float32)
-        )
+        pos = np.asarray(frame.pos, dtype=np.float64)
+        quat = np.asarray(frame.quat, dtype=np.float64)
+        live = np.flatnonzero(self._prev_alive)
+        live_rot_t = {int(i): _quat_to_rot(quat[i]).T for i in live}
         for k in shooters:
             tgt = int(frame.fired_target[k])
             if tgt < 0 or tgt >= len(sc.units):
                 continue
-            start, end = geometry.laser_segment(
-                bodies[k], quat[k], bodies[tgt], jnp.float32(sc.units[k]["attack_range"])
-            )
-            _, frac = geometry.laser_hit(start, end, bodies, quat, sc.laser_obstacles)
-            stop = start + min(float(frac), 1.0) * (end - start)
+            rot = _quat_to_rot(quat[k])
+            start = pos[k] + rot @ LASER_OFFSET
+            vec = pos[tgt] - start
+            dist = float(np.linalg.norm(vec))
+            if dist < 1e-9:
+                continue
+            delta = vec * (float(sc.units[k]["attack_range"]) / dist)
+            frac = 1.0
+            if delta[2] < -1e-9 and start[2] > 0.0:  # Floor z = 0
+                t_floor = -start[2] / delta[2]
+                if 0.0 < t_floor < frac:
+                    frac = t_floor
+            for m in range(len(sc.obs_centers)):
+                t_hit = _ray_obb_fraction(
+                    start, delta, sc.obs_centers[m], sc.obs_rot_t[m], sc.obs_half_sizes[m]
+                )
+                if t_hit < frac:
+                    frac = t_hit
+            for j in live:
+                t_hit = _ray_obb_fraction(
+                    start, delta, pos[j], live_rot_t[int(j)], DRONE_HALF_EXTENTS
+                )
+                if t_hit < frac:
+                    frac = t_hit
+            stop = start + frac * delta
             color = ALLY_LASER_RGBA if k < sc.n_allies else ENEMY_LASER_RGBA
             self._active_lasers.append(
-                (
-                    np.asarray(start, np.float32),
-                    np.asarray(stop, np.float32),
-                    color,
-                    self.laser_ttl_ticks,
-                )
+                (start.astype(np.float32), stop.astype(np.float32), color, self.laser_ttl_ticks)
             )
 
 
@@ -905,7 +984,7 @@ def replay_recording(
         record=record,
         addr=addr,
         virtual_obstacles=virtual_obstacles,
-        max_queue=max(rec.n_ticks + 8, 64),
+        block_when_full=True,
     ) as viewer:
         t_start = time.monotonic()
         t0 = float(rec.t[0]) if rec.n_ticks else 0.0

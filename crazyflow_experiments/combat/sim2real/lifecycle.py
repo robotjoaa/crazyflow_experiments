@@ -74,7 +74,9 @@ class LifecycleConfig:
     Attributes:
         takeoff_speed: Climb rate of the takeoff from the pad to the start pose.
         land_speed: Descent rate of a landing.
-        retire_speed: Speed of a retiring drone toward its exit zone; ORCA3D needs more than 0.5.
+        retire_speed: Speed of a retiring drone toward its exit zone.
+        retire_accel: Acceleration bound in m/s^2 of a retiring drone's ORCA3D velocity changes,
+            letting it decelerate smoothly into walls and corners without bouncing.
         handover_pos: Largest distance of a holding drone from its start pose to be handed over.
         handover_yaw: Largest yaw error, rad.
         handover_speed: Largest speed.
@@ -101,6 +103,7 @@ class LifecycleConfig:
     takeoff_speed: float = 0.4
     land_speed: float = 0.3
     retire_speed: float = 0.55
+    retire_accel: float = 2.5
     handover_pos: float = 0.1
     handover_yaw: float = 0.3
     handover_speed: float = 0.1
@@ -186,7 +189,9 @@ class _Drones:
     steady: np.ndarray  # Ticks in a row within the hand-over tolerances
     zone: np.ndarray  # Exit zone index, -1 for none
     last_pos: np.ndarray  # Last valid measured position
+    last_vel: np.ndarray  # Last valid measured velocity
     last_yaw: np.ndarray  # Last valid measured yaw
+    retire_vel: np.ndarray  # Last commanded velocity of retiring ORCA3D
     events: list[Event] = field(default_factory=list)
 
 
@@ -228,9 +233,11 @@ class Mission:
             game.map.obstacle_pos,
             game.map.obstacle_radius,
             DT,
+            min_speed=min(0.5, 0.5 * cfg.retire_speed),
             tie_to_velocity=True,
             fallback="least_violation",
             walls=game.map.arena_box if game.map.wall_planes else None,
+            accel_step=cfg.retire_accel * DT,
         )
         self._orca = jax.jit(orca)
         self.drones = None
@@ -250,7 +257,9 @@ class Mission:
             steady=np.zeros(n, int),
             zone=np.full(n, -1),
             last_pos=pos.copy(),
+            last_vel=np.zeros((n, 3)),
             last_yaw=self.start_yaw.copy(),
+            retire_vel=np.zeros((n, 3)),
         )
         self.tick = 0
         self.aborted = None
@@ -278,6 +287,7 @@ class Mission:
         bad = self._invalid(snapshot)
         good_pos = np.where(bad[:, None], d.last_pos, pos)
         d.last_pos = good_pos
+        d.last_vel = np.where(bad[:, None], 0.0, vel)
         quat = np.where(bad[:, None], [0.0, 0.0, 0.0, 1.0], np.asarray(snapshot.quat, np.float64))
         yaw = Rotation.from_quat(quat).as_euler("xyz")[:, 2]
         d.last_yaw = np.where(bad, d.last_yaw, yaw)
@@ -360,8 +370,10 @@ class Mission:
                 jnp.asarray(in_air),
                 jnp.zeros(self.n, bool),
                 jnp.zeros(self.n, bool),
+                last_cmd=jnp.asarray(d.retire_vel, jnp.float32),
             )
             orca_vel = np.where(retiring[:, None], np.asarray(new_vel, np.float64), 0.0)
+        d.retire_vel = orca_vel
         for i in np.flatnonzero(retiring):
             far = np.linalg.norm(d.ref[i] - good_pos[i]) > cfg.anchor_bound
             d.ref[i] = (good_pos[i] if far else d.ref[i]) + orca_vel[i] * DT
@@ -426,6 +438,9 @@ class Mission:
         d.target[i] = np.array([*self.zones[zone], height])
         d.ref[i] = pos[i].copy()
         d.yaw[i] = self._yaw_of(i)
+        v = d.last_vel[i]
+        speed = float(np.linalg.norm(v))
+        d.retire_vel[i] = v * min(1.0, cfg.retire_speed / max(speed, 1e-9))
         self._enter(i, Phase.RETIRING, f"{reason}: to exit zone {zone}")
 
     def _land_here(self, i: int, pos: np.ndarray, reason: str):

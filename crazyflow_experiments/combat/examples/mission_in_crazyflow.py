@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import time
 from pathlib import Path
 
 import jax
@@ -35,6 +36,7 @@ def main(
     raw_record: Path | None = None,
     addr: str | None = None,
     virtual_obstacles: bool = False,
+    realtime: bool = False,
 ):
     """Fly one mission, log its transitions and optionally visualize/record it in Rerun."""
     if run is None:  # SMAX allies on the lab drones
@@ -57,10 +59,13 @@ def main(
             raw_record=raw_record,
             addr=addr,
             virtual_obstacles=virtual_obstacles,
+            block_when_full=True,  # Offline sim: never drop frames
         )
         if use_viewer
         else contextlib.nullcontext()
     )
+    period = 1.0 / agent.spec.game_freq
+    next_tick = time.monotonic()
     with ctx as viewer:
         while True:
             out = mission.step(snapshot)
@@ -75,6 +80,11 @@ def main(
             if out.done:
                 break
             snapshot = backend.fly(out.setpoint)
+            if realtime:
+                next_tick += period
+                wait = next_tick - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
 
 
 if __name__ == "__main__":
@@ -90,6 +100,7 @@ if __name__ == "__main__":
     parser.add_argument("--raw-record", type=Path, default=None, help="Save raw .npz log")
     parser.add_argument("--addr", type=str, default=None, help="Remote Rerun viewer host:port")
     parser.add_argument("--virtual-obstacles", action="store_true")
+    parser.add_argument("--realtime", action="store_true", help="Pace simulation at 30 Hz")
     args = parser.parse_args()
     main(
         args.run,
@@ -100,4 +111,5 @@ if __name__ == "__main__":
         raw_record=args.raw_record,
         addr=args.addr,
         virtual_obstacles=args.virtual_obstacles,
+        realtime=args.realtime,
     )
